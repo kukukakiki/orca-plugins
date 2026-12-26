@@ -1,0 +1,51 @@
+{
+  "manifestVersion": 2,
+  "id": "activity-trace",
+  "name": "Vivid Activity Trace",
+  "version": "1.0.0",
+  "description": "Live, local agent activity with folding, change summaries and approval indicators.",
+  "author": { "name": "kukukakiki" },
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.259" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker/index.ts",
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      { "id": "activity-trace", "title": "Activity Trace", "icon": "activity", "entry": "src/panel/main.ts", "ui": "html" }
+    ],
+    "hooks": [
+      { "event": "agent.tool.before", "onError": "pass" },
+      { "event": "agent.tool.after" },
+      { "event": "agent.prompt.before", "onError": "pass" }
+    ],
+    "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }],
+    "commands": [
+      { "id": "activity-trace.toggleSidebar", "title": "Activity Trace: Toggle right sidebar", "action": "sidebar.right.toggle" },
+      { "id": "activity-trace.scope", "title": "Activity Trace: Switch workspace scope" },
+      { "id": "activity-trace.demo", "title": "Activity Trace: Toggle demo" },
+      { "id": "activity-trace.reset", "title": "Activity Trace: Clear history" }
+    ],
+    "keybindings": [{ "key": "Mod+Alt+V", "command": "activity-trace.toggleSidebar" }],
+    "statusBarItems": [
+      { "id": "activity-trace", "text": "Activity Trace", "icon": "activity", "tooltip": "Toggle right sidebar", "command": "activity-trace.toggleSidebar" }
+    ],
+    "settings": [
+      { "key": "scope", "title": "Workspace scope", "type": "string", "default": "focused", "enum": ["focused", "all"] },
+      { "key": "transcripts", "title": "Read local agent transcripts", "type": "boolean", "default": true },
+      { "key": "fold", "title": "Fold earlier steps", "type": "boolean", "default": true },
+      { "key": "foldFailed", "title": "Also fold failed steps", "type": "boolean", "default": false },
+      { "key": "density", "title": "Row density", "type": "string", "default": "compact", "enum": ["compact", "standard"] },
+      { "key": "strength", "title": "Category color strength", "type": "string", "default": "full", "enum": ["full", "soft", "faded", "dim"] },
+      { "key": "loader", "title": "Running animation", "type": "string", "default": "spinner", "enum": ["spinner", "sparkle", "orb", "snake", "matrix"] },
+      { "key": "statusBar", "title": "Show status bar badge", "type": "boolean", "default": true }
+    ]
+  }
+}
