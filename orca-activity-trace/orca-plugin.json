@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "description": "Live, local agent activity with folding, change summaries and approval indicators.",
   "author": { "name": "kukukakiki" },
+  "repository": "https://github.com/kukukakiki/orca-activity-trace",
   "license": "MIT",
   "engines": { "orca": ">=1.4.274" },
   "execution": "trusted-worker",

@@ -1,6 +1,6 @@
 # Vivid Activity Trace
 
-Orca ≥ 1.4.259 原生侧栏插件。无需构建、npm 运行时依赖、网络或外部资源。Orca 直接加载 `src/worker/index.ts` 和 `src/panel/main.ts`。
+Orca ≥ 1.4.274 原生侧栏插件。无需构建、npm 运行时依赖、网络或外部资源。Orca 直接加载 `src/worker/index.ts` 和 `src/panel/main.ts`。
 
 - **Mod+Alt+V** 切换右侧栏，在 **Activity Trace** 中查看当前或全部工作区。点击 ↗ 才调用 `terminal.focus`。未归属的终端只在「全部」中出现；已识别的远程工作区仅显示状态。
 - 点击摘要展开分段，点击步骤查看可用的命令、路径、Diff、思考片段、结果和错误。`blocked` 和 `waiting` 表示等待人工操作，不表示已经批准。
