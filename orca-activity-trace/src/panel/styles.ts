@@ -31,8 +31,8 @@ nav,header,.row,.summary,.file,aside,.fold-right,.row-right,.file-stat,.detail-m
 nav { min-height:32px; padding:3px 0; gap:3px; color:var(--muted); justify-content:flex-end }
 .nav-summary { display:flex; align-items:center; gap:10px; margin-right:auto; font-size:11.5px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden }
 .nav-summary span { display:inline-flex; align-items:center; gap:5px }
-.nav-summary span::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--blue) }
-.nav-summary .waiting::before { background:var(--amber) }
+.nav-summary .working { color:var(--blue) }
+.nav-summary .waiting::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--amber) }
 .icon-btn { width:26px; height:26px; border-radius:6px; display:inline-flex; align-items:center; justify-content:center; flex:none; padding:0; color:var(--muted) }
 .icon-btn:hover:not(:disabled) { color:var(--fg) }
 .icon-btn:active:not(:disabled) { transform:scale(.95) }
@@ -44,6 +44,15 @@ nav { min-height:32px; padding:3px 0; gap:3px; color:var(--muted); justify-conte
 .confirm-actions button.danger { color:var(--bad); border-color:color-mix(in srgb,var(--bad) 35%,transparent) }
 article { border:1px solid var(--line); border-radius:8px; margin-bottom:8px; overflow:hidden; background:color-mix(in srgb,var(--fg) 2.5%,var(--bg)) }
 article.collapsed { margin-bottom:6px }
+article.archived { opacity:.84 }
+article.archived:hover,article.archived:focus-within { opacity:1 }
+.archive-group { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:6px }
+.archive-toggle { width:100%; display:flex; align-items:center; gap:6px; min-height:28px; padding:4px 6px; border-radius:6px; color:var(--muted); font-size:11.5px; font-weight:600 }
+.archive-toggle:hover { color:var(--fg); background:var(--surface) }
+.archive-ico { display:inline-flex; align-items:center; color:var(--muted); flex:none }
+.archive-toggle .pill { margin-left:auto }
+.archive-list { display:flex; flex-direction:column }
+.empty.is-quiet { padding:22px 16px }
 header { background:var(--surface1); padding:7px 8px; min-height:46px; border-bottom:1px solid var(--line) }
 article.collapsed header { border-bottom:none }
 .card-toggle { display:flex; align-items:center; gap:7px; min-width:0; flex:1; padding:2px 4px; margin:-2px -4px }
@@ -52,22 +61,24 @@ article.collapsed header { border-bottom:none }
 .agent-avatar,.model-logo { flex:none; display:block; color:var(--brand,var(--muted)) }
 .agent-avatar { padding:3px; border-radius:30%; background:color-mix(in srgb,currentColor 15%,transparent) }
 .empty .agent-avatar { padding:5px }
-[data-brand=pi] { --brand:#63D5B1 }
-[data-brand=antigravity],[data-brand=qwen] { --brand:#A78BFA }
-[data-brand=claude] { --brand:#E5855B }
-[data-brand=codex],[data-brand=openai],[data-brand=deepseek] { --brand:#60A5FA }
+[data-brand=pi],[data-brand=codeium],[data-brand=windsurf] { --brand:#63D5B1 }
+[data-brand=antigravity],[data-brand=qwen],[data-brand=omp] { --brand:#A78BFA }
+[data-brand=claude],[data-brand=mistral] { --brand:#E5855B }
+[data-brand=codex],[data-brand=openai],[data-brand=deepseek],[data-brand=copilot],[data-brand=meta],[data-brand=perplexity] { --brand:#60A5FA }
 [data-brand=gemini] { --brand:#8AB4F8 }
 .agent-avatar[data-brand=gemini] { --brand:#7EB3FF; background:color-mix(in srgb,#A78BFA 16%,transparent) }
-[data-brand=orca],[data-brand=glm] { --brand:#38BDF8 }
+[data-brand=orca],[data-brand=glm],[data-brand=trae],[data-brand=doubao] { --brand:#38BDF8 }
 [data-brand=minimax] { --brand:#F472B6 }
-[data-brand=mimo] { --brand:#FB923C }
-[data-brand=kimi],[data-brand=grok] { --brand:var(--fg) }
+[data-brand=mimo],[data-brand=aider] { --brand:#FB923C }
+[data-brand=kilo] { --brand:#FACC15 }
+[data-brand=kimi],[data-brand=grok],[data-brand=opencode],[data-brand=cursor],[data-brand=droid],[data-brand=cline],[data-brand=ollama] { --brand:var(--fg) }
 html.light .agent-avatar,html.light .model-logo { color:color-mix(in srgb,var(--brand,var(--muted)) 64%,#101828) }
 .identity { display:flex; flex-direction:column; min-width:0; flex:1; gap:1px }
 .id-top { display:flex; align-items:center; gap:6px; min-width:0 }
 .agent-name { font-size:13px; line-height:17px; font-weight:600; flex:0 1 auto; min-width:0 }
 .model-tag { display:inline-flex; align-items:center; gap:4px; min-width:0; overflow:hidden; flex:0 1000 auto }
 .model-name { font-size:11px; line-height:15px; color:var(--muted) }
+.id-title { font-size:12px; line-height:16px; color:var(--fg); opacity:.88 }
 .id-sub { font-size:11.5px; line-height:15px }
 .card-status { display:flex; align-items:center; gap:6px; flex:none }
 .chip { display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:600; padding:2px 7px; border-radius:999px; white-space:nowrap; flex:none; background:var(--surface2); color:var(--muted) }
@@ -77,7 +88,10 @@ html.light .agent-avatar,html.light .model-logo { color:color-mix(in srgb,var(--
 .chip.waiting,.chip.blocked { color:var(--amber); background:color-mix(in srgb,var(--amber) 14%,transparent); border:1px solid color-mix(in srgb,var(--amber) 34%,transparent) }
 .chip-short { display:none }
 .remote,aside { padding:9px 10px; color:var(--muted) } aside { flex-wrap:wrap; color:var(--amber) }
+.remote.is-waiting { display:flex; align-items:center; gap:6px }
+.remote.is-waiting .curve-loader { color:var(--blue) }
 .empty { display:flex; flex-direction:column; align-items:center; text-align:center; gap:6px; padding:34px 18px; line-height:1.6; color:var(--muted) }
+.empty .curve-loader { color:var(--blue) }
 .empty strong { color:var(--fg); font-size:13px }
 .empty p { margin:0; font-size:12px }
 .clip { min-width:0; text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
@@ -172,16 +186,26 @@ main:not(.full) .step.completed .cat-icon,main:not(.full) .step.canceled .cat-ic
 main:not(.full) .step:hover .cat-icon,main:not(.full) .step.is-open .cat-icon,main:not(.full) .summary:hover .look-bar,main:not(.full) .summary:hover .fold-tile { opacity:1 }
 
 /* Running loaders */
+.curve-loader { display:block; flex:none; color:currentColor }
+.disc-box .curve-loader { color:var(--blue) }
+.curve-track { opacity:.12 }
+.curve-tail { opacity:.28; stroke-dasharray:28 72 }
+.curve-glow { opacity:.65; stroke-dasharray:14 86 }
+.curve-head { opacity:1; stroke-dasharray:4 96 }
+.curve-tail,.curve-glow,.curve-head { animation:curve-orbit 1.25s linear infinite }
+.curve-loader[data-curve=rose] { animation:rotate 10s linear infinite }
+.curve-loader[data-curve=rose] .curve-tail,.curve-loader[data-curve=rose] .curve-glow,.curve-loader[data-curve=rose] .curve-head { animation-duration:1.7s }
 .loader { position:relative; display:inline-block; width:13px; height:13px; vertical-align:middle; color:var(--blue) }
 .spinner { border:2px solid color-mix(in srgb,var(--blue) 28%,transparent); border-top-color:var(--blue); border-right-color:var(--blue); border-radius:50%; animation:rotate .8s linear infinite }
 .sparkle { background:var(--blue); clip-path:polygon(50% 0,65% 35%,100% 50%,65% 65%,50% 100%,35% 65%,0 50%,35% 35%); animation:pulse .75s alternate infinite }
 .orb { border-radius:50%; background:radial-gradient(circle at 30% 25%,var(--fg),var(--blue) 65%); animation:pulse 1.1s alternate infinite }
 .snake { border:3px dotted var(--blue); border-left-color:transparent; border-radius:50%; animation:rotate 1s steps(8) infinite }
 .matrix { background:repeating-linear-gradient(0deg,var(--blue) 0 2px,transparent 2px 4px); mask:repeating-linear-gradient(90deg,black 0 2px,transparent 2px 4px); animation:fall .5s steps(4) infinite }
+@keyframes curve-orbit { from { stroke-dashoffset:0 } to { stroke-dashoffset:-100 } }
 @keyframes rotate { to { transform:rotate(360deg) } }
 @keyframes pulse { to { transform:scale(.58); opacity:.55 } }
 @keyframes fall { to { background-position:0 4px } }
-@media(prefers-reduced-motion:reduce) { .loader { animation:none } .icon-btn:active:not(:disabled) { transform:none } }
+@media(prefers-reduced-motion:reduce) { .loader,.curve-loader,.curve-tail,.curve-glow,.curve-head { animation:none !important } .icon-btn:active:not(:disabled) { transform:none } }
 @media(max-width:349px) {
   .file-count,.uncounted,.blocks { display:none }
   .card-status { flex-direction:column-reverse; align-items:flex-end; gap:2px }

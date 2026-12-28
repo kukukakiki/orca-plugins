@@ -379,6 +379,7 @@ test('structured Pi session: resolves real agent instead of antigravity and tail
   const f = fixture()
   const piFile = f.file('.pi/agent/sessions/--work--/2026-12-25T15-01-23-157Z_pi-uuid-1.jsonl',
     {type:'model_change',timestamp:'2026-12-25T15:01:23.500Z',provider:'openai-codex',modelId:'gpt-6.3-astra'},
+    {type:'message',timestamp:'2026-12-25T15:01:23.800Z',id:'m0',message:{role:'user',content:[{type:'text',text:'Inspect repo carefully'}]}},
     {type:'message',timestamp:'2026-12-25T15:01:24.000Z',id:'m1',message:{role:'assistant',content:[
       {type:'thinking',thinking:'inspect repo'},
       {type:'toolCall',id:'tc1',name:'bash',arguments:{command:'ls -la'}}
@@ -396,6 +397,7 @@ test('structured Pi session: resolves real agent instead of antigravity and tail
     const [piStream] = (await read(w)).streams
     assert.equal(piStream.agent,'pi')
     assert.equal(piStream.model,'gpt-6.3-astra')
+    assert.equal(piStream.title,'Inspect repo carefully')
     assert.deepEqual(piStream.rows.map(r=>r.summary),['inspect repo','ls -la'])
     assert.deepEqual(piStream.rows.map(r=>r.status),['completed','completed'])
     assert.equal(piStream.rows[1].end! - piStream.rows[1].start,1000)
@@ -424,4 +426,100 @@ test('tail: UTF-8 split across reads and polls, incomplete lines, size cap, trun
     symlinkSync(dirname(path),join(f.base,'link'),'junction')
     assert.equal(await tail.read(f.base,join(f.base,'link/test.jsonl.real'),()=>true,()=>{},()=>assert.fail()),false)
   } finally { f.clean() }
+})
+
+test('status bar tooltip localizes to Chinese from synced panel locale and persists across mounts until reset', async () => {
+  const host = mockHost({results})
+  let w = await mountWorker(worker,{host})
+  try {
+    await w.emit('agent.status.changed',{...status,state:'working',receivedAt:Date.now()})
+    await read(w)
+    await new Promise(r => setTimeout(r,140))
+    const enCall = host.callsOf('statusBar.update').at(-1) as {tooltip?:string}
+    assert.equal(enCall.tooltip,'Activity Trace · 1 working · 0 waiting')
+    await w.request('trace.sync',{locale:'zh-CN'})
+    const zhCall = host.callsOf('statusBar.update').at(-1) as {tooltip?:string}
+    assert.equal(zhCall.tooltip,'活动追踪 · 1 工作中 · 0 等待操作')
+  } finally { await w.deactivate() }
+  w = await mountWorker(worker,{host})
+  try {
+    await read(w)
+    const persisted = host.callsOf('statusBar.update').at(-1) as {tooltip?:string}
+    assert.equal(persisted.tooltip,'活动追踪 · 0 工作中 · 0 等待操作')
+    await w.request('trace.sync',{locale:'en-US'})
+    assert.equal((host.callsOf('statusBar.update').at(-1) as {tooltip?:string}).tooltip,'Activity Trace · 0 working · 0 waiting')
+    await w.request('trace.sync',{locale:'zh-CN'})
+    await w.request('trace.reset')
+    assert.equal(host.data().storage['locale.v1'],'zh-CN')
+    assert.equal((host.callsOf('statusBar.update').at(-1) as {tooltip?:string}).tooltip,'活动追踪 · 0 工作中 · 0 等待操作')
+  } finally { await w.deactivate() }
+})
+
+test('captures session and task titles from agents.list and status events, redacts secrets, and persists across checkpoints', async () => {
+  const host = mockHost({results:{
+    ...results,
+    'agents.list':{agents:[
+      {terminalId:null,agent:'antigravity',title:'排查 orca-activity-trace 显示',state:'done',stateStartedAt:1,sessionId:'s-a'},
+      {terminalId:'t1',agent:'codex',title:'Fallback Title',task:{title:'Review token=secretValue'},state:'working',stateStartedAt:2,sessionId:'s-b'}
+    ]}
+  }})
+  let w = await mountWorker(worker,{host})
+  try {
+    await w.hooks.fire('agent.tool.before',{...call,callId:'c-title-1'})
+    await w.emit('agent.status.changed',{workspaceId:'w1',paneKey:'p-c',sessionId:'s-c',title:'Design Orca console layout',state:'working',receivedAt:3})
+    const snap = await read(w)
+    const sa = snap.streams.find(s => s.sessionId === 's-a')
+    const sb = snap.streams.find(s => s.sessionId === 's-b')
+    const sc = snap.streams.find(s => s.sessionId === 's-c')
+    assert.equal(sa?.title,'排查 orca-activity-trace 显示')
+    assert.equal(sb?.title,'Review token=***')
+    assert.equal(sc?.title,'Design Orca console layout')
+    assert(!JSON.stringify(snap).includes('secretValue'))
+  } finally { await w.deactivate() }
+  w = await mountWorker(worker,{host})
+  try {
+    const restored = await read(w)
+    assert.equal(restored.streams.find(s => s.sessionId === 's-b')?.title,'Review token=***')
+  } finally { await w.deactivate() }
+})
+
+test('reconciles idle or restored streams absent from agents.list into archived, and restores them if re-listed or active', async () => {
+  const f = fixture(), host = mockHost({results:{
+    ...results,
+    'agents.list':{agents:[
+      {terminalId:'t1',agent:'antigravity',title:'Kept chat',state:'done',stateStartedAt:1,sessionId:'kept'},
+      {terminalId:'t2',agent:'pi',title:'Old chat',state:'done',stateStartedAt:2,sessionId:'removed'}
+    ]}
+  }})
+  let {w,runtime} = await f.mount(host)
+  try {
+    await w.hooks.fire('agent.tool.before',{...call,workspaceId:'w1',terminalId:'t1',callId:'c-keep'})
+    await w.hooks.fire('agent.tool.before',{...call,workspaceId:'w1',terminalId:'t2',callId:'c-rem'})
+    await w.emit('agent.status.changed',{workspaceId:'w1',terminalId:'t1',sessionId:'kept',paneKey:'p-kept',state:'done',receivedAt:10})
+    await w.emit('agent.status.changed',{workspaceId:'w1',terminalId:'t2',sessionId:'removed',paneKey:'p-rem',state:'done',receivedAt:10})
+    let snap = await read(w)
+    assert(!snap.streams.some(s => s.archived))
+    // Simulate deleting the 'removed' session from Orca sidebar
+    host.respond('agents.list',{agents:[{terminalId:'t1',agent:'antigravity',title:'Kept chat',state:'done',stateStartedAt:1,sessionId:'kept'}]})
+    await runtime.reconcileHost()
+    snap = await read(w)
+    assert.equal(snap.streams.find(s => s.sessionId === 'kept')?.archived, undefined)
+    assert.equal(snap.streams.find(s => s.sessionId === 'removed')?.archived, true)
+    // Re-listing or a new active turn un-archives it
+    host.respond('agents.list',{agents:[
+      {terminalId:'t1',agent:'antigravity',title:'Kept chat',state:'done',stateStartedAt:1,sessionId:'kept'},
+      {terminalId:'t2',agent:'pi',title:'Old chat',state:'done',stateStartedAt:2,sessionId:'removed'}
+    ]})
+    await runtime.reconcileHost()
+    assert.equal((await read(w)).streams.find(s => s.sessionId === 'removed')?.archived, undefined)
+    host.respond('agents.list',{agents:[{terminalId:'t1',agent:'antigravity',title:'Kept chat',state:'done',stateStartedAt:1,sessionId:'kept'}]})
+    await runtime.reconcileHost()
+    assert.equal((await read(w)).streams.find(s => s.sessionId === 'removed')?.archived, true)
+  } finally { await w.deactivate() }
+  ({w,runtime} = await f.mount(host))
+  try {
+    const reloaded = await read(w)
+    assert.equal(reloaded.streams.find(s => s.sessionId === 'kept')?.archived, undefined)
+    assert.equal(reloaded.streams.find(s => s.sessionId === 'removed')?.archived, true)
+  } finally { await w.deactivate(); f.clean() }
 })

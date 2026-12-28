@@ -1,6 +1,7 @@
 import type { OrcaWorkerApi, PluginEvents, PluginHooks } from 'orca/worker'
 import '../protocol'
 import { defaults, waiting, type Scope, type Settings } from '../core/model'
+import { strings } from '../core/i18n'
 import { Collector } from './collector'
 import { ContextRegistry } from './context'
 import { TraceStore } from './store'
@@ -9,6 +10,11 @@ import { Checkpoints } from './checkpoint'
 import { demoData } from './demo'
 import { Transcripts, type TranscriptRoots } from './transcript'
 
+const LOCALE_KEY = 'locale.v1'
+function defaultLocale() {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+  return env?.LC_ALL || env?.LC_MESSAGES || env?.LANG || Intl.DateTimeFormat().resolvedOptions().locale || 'en'
+}
 function bound<T>(promise: Promise<T>, ms = 2500): Promise<T | null> {
   return Promise.race([
     promise.catch(() => null),
@@ -33,6 +39,7 @@ export class ActivityTraceRuntime {
   readonly ready: Promise<void>
   private checkpoints: Checkpoints
   private settings = defaults
+  private locale = defaultLocale()
   private storageError = false
   private demo?: ReturnType<typeof demoData>
   private lastBadge = ''
@@ -48,6 +55,31 @@ export class ActivityTraceRuntime {
   private pollGeneration = 0
   private loadingSettings = false
   private nextAgentLookup = new Map<string, number>()
+  private nextHostReconcile = 0
+  private terminalTitles = new Map<string, string>()
+
+  private applyAgentList(workspaceId: string, agents: { terminalId: string | null; title: string | null; agent: string | null; state: 'working' | 'blocked' | 'waiting' | 'done'; stateStartedAt: number; sessionId?: string | null; task?: { title: string } | null }[]) {
+    const listed = new Set<string>()
+    let flipped = false
+    for (const a of agents) {
+      if (!a.terminalId && !a.sessionId) continue
+      if (a.terminalId) this.contexts.bindTerminal(a.terminalId, workspaceId)
+      const ctx = this.contexts.resolve({ ...a, workspaceId })
+      listed.add(ctx.key)
+      if (a.sessionId) listed.add(a.sessionId)
+      if (a.terminalId) listed.add(a.terminalId)
+      const title = a.task?.title || a.title || (a.terminalId ? this.terminalTitles.get(a.terminalId) : undefined)
+      if (this.store.status(ctx, a.state, a.stateStartedAt, a.agent, true, title)) flipped = true
+    }
+    return this.store.reconcile(workspaceId, listed, id => this.contexts.canonical(id)) || flipped
+  }
+
+  private recordTerminals(terminals?: { id: string; title?: string }[]) {
+    for (const t of terminals ?? []) {
+      const title = t.title?.trim()
+      if (title) this.terminalTitles.set(t.id, title)
+    }
+  }
 
   constructor(private orca: OrcaWorkerApi, roots: Partial<TranscriptRoots> = {}) {
     this.transcripts = new Transcripts(this.store, roots)
@@ -63,18 +95,22 @@ export class ActivityTraceRuntime {
     })
     this.ready = this.start().catch(() => orca.log('Trace started with limited context'))
     this.collector = new Collector(event => this.consume(event), 1024, this.ready)
-    this.pollTimer = setInterval(() => { void this.pollTranscripts() }, 1000)
+    this.pollTimer = setInterval(() => { void this.pollTick() }, 1000)
     ;(this.pollTimer as { unref?: () => void }).unref?.()
   }
   private async start() {
-    const [saved, ctx] = await Promise.all([this.checkpoints.load(),
+    const [saved, savedLocale, ctx] = await Promise.all([this.checkpoints.load(),
+      this.orca.storage.get(LOCALE_KEY).catch(() => null),
       bound(this.orca.host.call('workspace.readContext', undefined)), this.loadSettings()])
+    if (typeof savedLocale === 'string' && savedLocale.trim()) this.locale = savedLocale.trim()
+    this.badge()
     for (const stream of saved) {
       const identity = { ...stream, paneKey: stream.paneKey ?? undefined }
       const context = this.contexts.resolve(identity)
       this.store.restore(context, stream)
     }
     this.contexts.focus(ctx)
+    this.recordTerminals(ctx?.terminals)
     this.initialContext = this.contextKey(ctx)
     await this.refresh()
     this.sync.mark()
@@ -104,7 +140,10 @@ export class ActivityTraceRuntime {
     const active = (list?.workspaces ?? []).filter(w => w.id === focused || w.status?.terminalCount ||
       (w.status && w.status.state !== 'inactive'))
     const remote = new Set(active.filter(w => w.hostId && w.hostId !== 'local').map(w => w.id))
-    const ids = [...new Set([...(focused ? [focused] : []), ...active.map(w => w.id)])]
+    const stored = this.settings.scope === 'all'
+      ? this.store.view().map(s => this.contexts.canonical(s.workspaceId)).filter((x): x is string => !!x)
+      : []
+    const ids = [...new Set([...(focused ? [focused] : []), ...active.map(w => w.id), ...stored])]
     // Bound host concurrency. SSH terminals may be listed before their first
     // agent status; even a hook without workspaceId must stay status-only.
     for (let start = 0; start < ids.length; start += 4) {
@@ -116,14 +155,11 @@ export class ActivityTraceRuntime {
         ])
         if (id !== this.refreshId || this.closed) return
         for (const t of terminals?.terminals ?? []) this.contexts.bindTerminal(t.id, workspaceId)
-        for (const a of result?.agents ?? []) {
-          if (!a.terminalId && !a.sessionId) continue
-          if (a.terminalId) this.contexts.bindTerminal(a.terminalId, workspaceId)
-          const ctx = this.contexts.resolve({ ...a, workspaceId })
-          this.store.status(ctx, a.state, a.stateStartedAt, a.agent, true)
-        }
+        this.recordTerminals(terminals?.terminals)
+        if (result?.agents) this.applyAgentList(workspaceId, result.agents)
       }))
     }
+    this.nextHostReconcile = Date.now() + 3000
   }
   private contextKey(ctx: PluginEvents['workspace.changed']['context']) {
     return JSON.stringify([ctx?.workspaceId, ctx?.branch, ctx?.displayName, ctx?.terminals.map(t => t.id)])
@@ -136,12 +172,14 @@ export class ActivityTraceRuntime {
       this.initialContext = undefined
       if (initial === this.contextKey(e.data.context)) return
       this.contexts.focus(e.data.context)
+      this.recordTerminals(e.data.context?.terminals)
       void this.refresh().then(() => { if (!this.closed) this.sync.mark() })
     } else if (e.kind === 'prompt') {
       this.store.prompt(this.contexts.resolve({ terminalId: e.terminalId }))
     } else if (e.kind === 'status') {
       const ctx = this.contexts.resolve(e.data)
-      this.store.status(ctx, e.data.state, e.data.receivedAt || Date.now())
+      const title = e.data.title || (e.data.terminalId ? this.terminalTitles.get(e.data.terminalId) : undefined)
+      this.store.status(ctx, e.data.state, e.data.receivedAt || Date.now(), undefined, false, title)
     } else this.store.tool(this.contexts.resolve(e.data), e.kind, e.data, e.at)
     this.changed()
   }
@@ -154,7 +192,7 @@ export class ActivityTraceRuntime {
   // with a session ID but no agent kind. Resolve it via agents.list; never guess from paneKey.
   private async identifyAgents(enabled: () => boolean) {
     const now = Date.now()
-    const unknown = this.store.sources().filter(s => !s.agent && s.workspaceId && (this.nextAgentLookup.get(s.key) ?? 0) <= now)
+    const unknown = this.store.sources().filter(s => (!s.agent || !s.title) && s.workspaceId && (this.nextAgentLookup.get(s.key) ?? 0) <= now)
     if (!unknown.length) return
     for (const s of unknown) this.nextAgentLookup.set(s.key, now + 5000)
     for (const workspaceId of new Set(unknown.map(s => s.workspaceId!))) {
@@ -164,12 +202,42 @@ export class ActivityTraceRuntime {
       for (const a of list?.agents ?? []) {
         const s = unknown.find(s => s.workspaceId === workspaceId &&
           ((s.sessionId && s.sessionId === a.sessionId) || (s.terminalId && s.terminalId === a.terminalId)))
-        if (s && a.agent && this.store.identify(s.key, a.agent)) {
+        if (s && this.store.identify(s.key, a.agent, a.task?.title || a.title || (a.terminalId ? this.terminalTitles.get(a.terminalId) : undefined))) {
           this.nextAgentLookup.delete(s.key)
           this.sync.mark()
         }
       }
     }
+  }
+  async reconcileHost() {
+    if (this.closed || this.demo || this.loadingSettings) return false
+    await this.settled()
+    if (this.closed || this.demo || this.loadingSettings) return false
+    const focused = this.contexts.canonical(this.contexts.focused)
+    const ids = new Set<string>()
+    if (focused) ids.add(focused)
+    if (this.settings.scope === 'all') {
+      for (const s of this.store.view()) {
+        const ws = this.contexts.canonical(s.workspaceId)
+        if (ws) ids.add(ws)
+      }
+    }
+    if (!ids.size) return false
+    let changed = false
+    for (const workspaceId of ids) {
+      const result = await bound(this.orca.host.call('agents.list', { workspaceId }))
+      if (this.closed) return changed
+      if (result?.agents && this.applyAgentList(workspaceId, result.agents)) changed = true
+    }
+    if (changed) this.changed()
+    return changed
+  }
+  private async pollTick() {
+    if (Date.now() >= this.nextHostReconcile) {
+      this.nextHostReconcile = Date.now() + 3000
+      await this.reconcileHost().catch(() => false)
+    }
+    await this.pollTranscripts()
   }
   async pollTranscripts() {
     if (this.polling) return this.polling
@@ -189,16 +257,25 @@ export class ActivityTraceRuntime {
     return { settings: this.settings, demo: !!this.demo, streams,
       health: { droppedEvents: this.collector.droppedEvents, truncated: false, storageError: this.storageError } }
   }
+  private setLocale(locale: unknown) {
+    if (typeof locale !== 'string') return
+    const next = locale.trim()
+    if (!next || next === this.locale) return
+    this.locale = next
+    void this.orca.storage.set(LOCALE_KEY, next).catch(() => {})
+    this.badge()
+  }
   private badge() {
     const { streams, settings, demo } = this.snapshot()
     const asks = streams.filter(s => waiting(s.state)).length
     const active = streams.filter(s => s.state === 'working').length
     const text = `${demo ? 'Demo' : 'Trace'}  ▶ ${active}  ◇ ${asks}`
-    const sig = `${text}:${settings.statusBar}`
+    const tooltip = strings(this.locale).badgeTooltip(active, asks)
+    const sig = `${text}:${tooltip}:${settings.statusBar}`
     if (this.lastBadge === sig) return
     this.lastBadge = sig
     void this.orca.host.call('statusBar.update', { id: 'activity-trace', text, visible: settings.statusBar,
-      tone: asks ? 'warning' : active ? 'accent' : 'neutral', tooltip: `Activity Trace · ${active} working · ${asks} waiting` })
+      tone: asks ? 'warning' : active ? 'accent' : 'neutral', tooltip })
       .catch(() => { this.lastBadge = '' })
   }
   private async settled() { await this.ready; await this.collector.idle() }
@@ -223,6 +300,7 @@ export class ActivityTraceRuntime {
     this.refreshId++
     this.store.clear()
     this.nextAgentLookup.clear()
+    this.terminalTitles.clear()
     this.transcripts.reset()
     this.collector.droppedEvents = 0
     this.sync.forget()
@@ -243,7 +321,7 @@ export class ActivityTraceRuntime {
     events.on('agent.status.changed', data => { this.collector.push({ kind: 'status', data }, true) })
     events.on('workspace.changed', data => { this.collector.push({ kind: 'workspace', data }, true) })
     settings.onDidChange(() => { void this.loadSettings().then(() => { if (!this.closed) this.sync.mark() }) })
-    panels.handle('trace.sync', async cursor => { await this.settled(); return this.sync.sync(cursor) })
+    panels.handle('trace.sync', async input => { await this.settled(); this.setLocale(input?.locale); return this.sync.sync(input) })
     panels.handle('trace.detail', async ({ id }) => {
       await this.settled()
       if (this.demo) return this.demo.details.get(id) ?? null

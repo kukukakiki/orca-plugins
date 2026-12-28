@@ -6,13 +6,17 @@ import { bytes, fitStreams } from './sync'
 const KEY = 'trace.v1'
 export function checkpoint(streams: SavedStream[]): TraceCheckpoint {
   // No input, output, prompt, detail, or host call id crosses this boundary.
-  const recent = streams.filter(s => !s.remoteStatusOnly && s.rows.length).map(s => ({
-    ...s, workspaceName: mask(s.workspaceName), agent: mask(s.agent), ...(s.model ? { model: mask(s.model).slice(0, 64) } : {}),
-    rows: s.rows.filter(r => r.look !== 'think').slice(-150).map(({ id, turn, start, end, look, tool, summary, status, exitCode, changes, uncounted, callHash }) => ({
-      id, turn, start, end, look, callHash, tool: mask(tool), summary: mask(summary).slice(0, 140), status, exitCode,
-      changes: changes?.map(c => ({ ...c, file: mask(c.file) })), uncounted
-    }))
-  }))
+  const recent = streams.filter(s => !s.remoteStatusOnly && s.rows.length).map(s => {
+    const title = s.title ? mask(s.title).replace(/\s+/g, ' ').trim().slice(0, 80) : ''
+    return {
+      ...s, workspaceName: mask(s.workspaceName), agent: mask(s.agent), ...(s.model ? { model: mask(s.model).slice(0, 64) } : {}),
+      ...(title ? { title } : {}),
+      rows: s.rows.filter(r => r.look !== 'think').slice(-150).map(({ id, turn, start, end, look, tool, summary, status, exitCode, changes, uncounted, callHash }) => ({
+        id, turn, start, end, look, callHash, tool: mask(tool), summary: mask(summary).slice(0, 140), status, exitCode,
+        changes: changes?.map(c => ({ ...c, file: mask(c.file) })), uncounted
+      }))
+    }
+  })
   const rows = recent.flatMap(s => [...s.rows].reverse()).sort((a,b) => b.start - a.start)
   const keep = new Set(rows.slice(0, 150))
   for (const s of recent) s.rows = s.rows.filter(r => keep.has(r))

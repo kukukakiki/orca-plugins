@@ -18,7 +18,11 @@ type Slot = {
   detail: ActivityDetail
   pending?: Diff
 }
-type Stream = { ctx: TraceContext; agent: string; model?: string; state: AgentState; since: number; statusAt: number; slots: Slot[]; boundary: boolean }
+function cleanTitle(value?: string | null) {
+  const s = value ? mask(value).replace(/\s+/g, ' ').trim().slice(0, 80) : ''
+  return s || undefined
+}
+type Stream = { ctx: TraceContext; agent: string; model?: string; title?: string; promptTitle?: string; archived?: boolean; state: AgentState; since: number; statusAt: number; slots: Slot[]; boundary: boolean }
 
 // Identical timestamps are common within one response. Keep the original
 // block order even after GENERIC timestamps move parallel calls around.
@@ -60,6 +64,9 @@ export class TraceStore {
     }
     target.agent ||= src.agent
     target.model ||= src.model
+    target.title ||= src.title
+    target.promptTitle ||= src.promptTitle
+    if (!src.archived) target.archived = false
     target.slots.sort(chronological)
     if (src.since > target.since) Object.assign(target, { state: src.state, since: src.since, boundary: src.boundary })
     target.statusAt = Math.max(src.statusAt, target.statusAt)
@@ -67,7 +74,7 @@ export class TraceStore {
   }
   prompt(ctx: TraceContext) {
     const s = this.streams.get(ctx.key)
-    if (s) s.boundary = true // materialize only on a new call; no empty turns
+    if (s) { s.boundary = true; s.archived = false } // materialize only on a new call; no empty turns
   }
   retire(key: string) {
     const s = this.streams.get(key)
@@ -81,12 +88,19 @@ export class TraceStore {
       this.streams.set(s.ctx.key, s)
     }
   }
-  status(ctx: TraceContext, state: AgentState, at: number, agent?: string | null, fromList = false) {
+  status(ctx: TraceContext, state: AgentState, at: number, agent?: string | null, fromList = false, title?: string | null): boolean {
     const s = this.ensure(ctx, at)
+    let flipped = false
+    if ((fromList || state === 'working' || waiting(state)) && s.archived) {
+      s.archived = false
+      flipped = true
+    }
     if (agent) s.agent = mask(agent).slice(0, 64)
+    const normalized = cleanTitle(title)
+    if (normalized) s.title = normalized
     // A hook's local arrival time is not a status timestamp. A delayed status
     // event is authoritative, but a stale agents.list poll must not undo a hook.
-    if (at < s.statusAt || (fromList && at < s.since && s.state !== 'unknown')) return
+    if (at < s.statusAt || (fromList && at < s.since && s.state !== 'unknown')) return flipped
     s.statusAt = at; s.since = at; s.state = state
     if (state === 'done') s.boundary = true
     const open = s.slots.filter(x => live(x.row))
@@ -96,9 +110,11 @@ export class TraceStore {
       } else x.row.status = waiting(state) && x === open.at(-1) ? 'asking' : 'running'
     }
     this.trim(s)
+    return flipped
   }
   tool(ctx: TraceContext, phase: 'before' | 'after', e: HookCall, at: number) {
     const s = this.ensure(ctx, at)
+    if (phase === 'before') s.archived = false
     if (ctx.remoteStatusOnly) { this.trim(s); return }
     s.agent = mask(e.agent).slice(0, 64)
     const tool = mask(e.tool).slice(0, 96), info = describeTool(tool, e.input, e.output)
@@ -160,13 +176,16 @@ export class TraceStore {
   }
   sources() {
     return [...this.streams.values()].filter(s => s.ctx.sessionId && !s.ctx.remoteStatusOnly)
-      .map(s => ({ ...s.ctx, agent: s.agent, since: s.since }))
+      .map(s => ({ ...s.ctx, agent: s.agent, title: s.title, since: s.since }))
   }
-  identify(key: string, agent: string) {
+  identify(key: string, agent?: string | null, title?: string | null) {
     const s = this.streams.get(key)
-    if (!s || s.agent || s.ctx.remoteStatusOnly) return false
-    s.agent = mask(agent).slice(0, 64)
-    return true
+    if (!s || s.ctx.remoteStatusOnly) return false
+    let changed = false
+    if (agent && !s.agent) { s.agent = mask(agent).slice(0, 64); changed = true }
+    const normalized = cleanTitle(title)
+    if (normalized && normalized !== s.title) { s.title = normalized; changed = true }
+    return changed
   }
   local(key: string) { return this.streams.get(key)?.ctx.remoteStatusOnly === false }
 
@@ -178,6 +197,13 @@ export class TraceStore {
     if (e.kind === 'model') {
       if (!e.model || s.model === e.model) return false
       s.model = e.model
+      return true
+    }
+    if (e.kind === 'title') {
+      if (s.promptTitle || !e.title) return false
+      const normalized = cleanTitle(e.title)
+      if (!normalized) return false
+      s.promptTitle = normalized
       return true
     }
     const callHash = e.kind === 'think' ? undefined : fingerprint(e.callId)
@@ -237,11 +263,31 @@ export class TraceStore {
     }
     if (this.streams.size > 1600) for (const [key, x] of this.streams) if (!x.slots.length) { this.streams.delete(key); break }
   }
+  reconcile(workspaceId: string, listed: Set<string>, canonical: (id: string | null) => string | null): boolean {
+    const target = canonical(workspaceId) ?? workspaceId
+    let changed = false
+    for (const s of this.streams.values()) {
+      if ((canonical(s.ctx.workspaceId) ?? s.ctx.workspaceId) !== target) continue
+      const present = listed.has(s.ctx.key) ||
+        (!!s.ctx.sessionId && listed.has(s.ctx.sessionId)) ||
+        (!!s.ctx.terminalId && listed.has(s.ctx.terminalId))
+      if (present) {
+        if (s.archived) { s.archived = false; changed = true }
+        continue
+      }
+      if (s.state === 'working' || waiting(s.state) || s.slots.some(x => live(x.row))) continue
+      if (!s.archived) { s.archived = true; changed = true }
+    }
+    return changed
+  }
   restore(ctx: TraceContext, stream: SavedStream) {
     const s = this.ensure(ctx, stream.since)
     if (ctx.remoteStatusOnly) return
     s.agent = stream.agent
     if (stream.model) s.model = mask(stream.model).slice(0, 64)
+    const normalized = cleanTitle(stream.title)
+    if (normalized) s.title = normalized
+    if (stream.archived) s.archived = true
     for (const { callHash, ...row } of stream.rows) {
       const pending = row.status === 'unknown' && row.end === null
       this.insert(s, { row, callHash, before: true, after: !pending, detail: {},
@@ -250,9 +296,13 @@ export class TraceStore {
     this.trim(s)
   }
   view(forCheckpoint = false): SavedStream[] {
-    return [...this.streams.values()].map(s => ({ ...s.ctx, agent: s.agent, ...(s.model ? { model: s.model } : {}), state: s.state, since: s.since,
-      rows: s.ctx.remoteStatusOnly ? [] : s.slots.map(x => forCheckpoint ? { ...x.row, callHash: x.callHash } : { ...x.row }) }))
-      .sort((a,b) => (b.rows.at(-1)?.start ?? b.since) - (a.rows.at(-1)?.start ?? a.since))
+    return [...this.streams.values()].map(s => {
+      const title = forCheckpoint ? s.title : (s.title ?? s.promptTitle)
+      return {
+        ...s.ctx, agent: s.agent, ...(s.model ? { model: s.model } : {}), ...(title ? { title } : {}), ...(s.archived ? { archived: true } : {}), state: s.state, since: s.since,
+        rows: s.ctx.remoteStatusOnly ? [] : s.slots.map(x => forCheckpoint ? { ...x.row, callHash: x.callHash } : { ...x.row })
+      }
+    }).sort((a,b) => (b.rows.at(-1)?.start ?? b.since) - (a.rows.at(-1)?.start ?? a.since))
   }
   detail(id: string): ActivityDetail | null {
     for (const s of this.streams.values()) {

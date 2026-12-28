@@ -3,6 +3,7 @@ import type { TraceSnapshot } from '../core/model'
 import { strings } from '../core/i18n'
 import { formatDuration } from '../core/timing'
 import { CSS } from './styles'
+import { curveLoader } from './icons'
 import { UiState, esc, render } from './render'
 import { PanelSync } from './sync'
 
@@ -12,7 +13,8 @@ document.head.appendChild(style)
 const root = document.createElement('div')
 document.body.appendChild(root)
 let t = strings(orca.locale)
-root.textContent = t.loading
+const loadingView = () => `<main><div class="empty">${curveLoader('rose', 36)}<p>${esc(t.loading)}</p></div></main>`
+root.innerHTML = loadingView()
 let snapshot: TraceSnapshot | undefined
 const COLLAPSED_KEY = 'activity-trace.collapsed'
 function loadCollapsed() {
@@ -67,7 +69,7 @@ async function details(id: string) {
     }
   }
 }
-const sync = new PanelSync(cursor => orca.plugin.request('trace.sync', cursor), next => {
+const sync = new PanelSync(cursor => orca.plugin.request('trace.sync', { ...cursor, locale: orca.locale }), next => {
   if (snapshot?.demo !== next.demo) {
     ui = new UiState()
     detailTokens.clear()
@@ -95,7 +97,7 @@ async function click(button: HTMLElement) {
   const { action, key = '' } = button.dataset
   if (action === 'retry') {
     ui.message = ''
-    if (!snapshot) root.innerHTML = `<main><p class="empty">${esc(t.loading)}</p></main>`
+    if (!snapshot) root.innerHTML = loadingView()
     else draw()
     return sync.pull()
   }
@@ -108,12 +110,16 @@ async function click(button: HTMLElement) {
       else ui.collapsed.add(key)
       if (!snapshot.demo) saveCollapsed()
       break
+    case 'archive':
+      ui.archiveOpen = !ui.archiveOpen
+      break
     case 'collapseAll': {
-      const allCollapsed = snapshot.streams.length > 0 && snapshot.streams.every(st => ui.collapsed.has(st.key))
+      const targetStreams = ui.archiveOpen ? snapshot.streams : snapshot.streams.filter(st => !st.archived)
+      const allCollapsed = targetStreams.length > 0 && targetStreams.every(st => ui.collapsed.has(st.key))
       if (allCollapsed) {
-        for (const st of snapshot.streams) ui.collapsed.delete(st.key)
+        for (const st of targetStreams) ui.collapsed.delete(st.key)
       } else {
-        for (const st of snapshot.streams) ui.collapsed.add(st.key)
+        for (const st of targetStreams) ui.collapsed.add(st.key)
         ui.expanded.clear()
         ui.details.clear()
         detailTokens.clear()
@@ -132,6 +138,7 @@ async function click(button: HTMLElement) {
       return
     case 'clear':
       ui.collapsed.clear()
+      ui.archiveOpen = false
       detailTokens.clear()
       saveCollapsed()
       await orca.plugin.request('trace.reset')
@@ -153,7 +160,7 @@ void sync.pull()
 window.addEventListener('focus', () => void sync.pull())
 setInterval(() => {
   const language = strings(orca.locale)
-  if (language !== t) { t = language; draw() }
+  if (language !== t) { t = language; draw(); void sync.pull() }
   const now = Date.now()
   root.querySelectorAll<HTMLElement>('[data-since]').forEach(el => {
     el.textContent = formatDuration(now - Number(el.dataset.since), orca.locale)

@@ -43,6 +43,8 @@ export interface TraceContext {
 export interface ActivityStream extends TraceContext {
   agent: string
   model?: string
+  title?: string
+  archived?: boolean
   state: AgentState
   since: number
   rows: Activity[]

@@ -6,7 +6,7 @@
   "description": "Live, local agent activity with folding, change summaries and approval indicators.",
   "author": { "name": "kukukakiki" },
   "license": "MIT",
-  "engines": { "orca": ">=1.4.259" },
+  "engines": { "orca": ">=1.4.274" },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker/index.ts",
@@ -19,7 +19,17 @@
   ],
   "contributes": {
     "panels": [
-      { "id": "activity-trace", "title": "Activity Trace", "icon": "activity", "entry": "src/panel/main.ts", "ui": "html" }
+      {
+        "id": "activity-trace",
+        "title": "Activity Trace",
+        "icon": {
+          "path": "M3 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0M9 19h8.5a3.5 3.5 0 0 0 0 -7h-11a3.5 3.5 0 0 1 0 -7H15M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel/main.ts",
+        "ui": "html"
+      }
     ],
     "hooks": [
       { "event": "agent.tool.before", "onError": "pass" },

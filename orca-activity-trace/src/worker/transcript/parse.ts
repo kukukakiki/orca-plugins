@@ -5,6 +5,7 @@ type Fields = Record<string, unknown>
 type Call = { callId: string; id?: string }
 export type TranscriptEvent = { at: number; turn: string } & (
   | { kind: 'model'; model: string }
+  | { kind: 'title'; title: string }
   | { kind: 'think'; id: string; note: string; order: number }
   | (Call & { kind: 'call'; tool: string; input: unknown; order: number })
   | (Call & { kind: 'result'; start?: number; exitCode?: number; preview: string; status: 'completed' | 'failed' | 'canceled' }))
@@ -15,6 +16,18 @@ function str(value: unknown) { return typeof value === 'string' ? value : '' }
 function text(value: unknown): string {
   if (Array.isArray(value)) return value.map(v => str(v) || str(object(v).text)).filter(Boolean).join('\n')
   return str(value) || str(object(value).text)
+}
+function cleanPromptTitle(raw: string): string {
+  const req = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw)
+  const s = (req ? req[1] : raw)
+    .replace(/<(?:CONTEXT_SUMMARY|ADDITIONAL_METADATA|SYSTEM_MESSAGE|INSTRUCTIONS|environment_context)>[\s\S]*?<\/(?:CONTEXT_SUMMARY|ADDITIONAL_METADATA|SYSTEM_MESSAGE|INSTRUCTIONS|environment_context)>/gi, ' ')
+    .replace(/<\/?[A-Z_]+>/g, ' ')
+    .replace(/\[Image #\d+\]/gi, ' ')
+    .replace(/<image\b[^>]*>?/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!s || /^# AGENTS\.md\b|^<(?:turn_aborted|command-message|local-command)/i.test(s) || /^──── From: /i.test(s)) return ''
+  return mask(s).slice(0, 80)
 }
 function timestamp(value: unknown) {
   const time = typeof value === 'number' ? value : Date.parse(str(value))
@@ -37,6 +50,7 @@ export class TranscriptParser {
   private pending: string[] = []
   private skipped = 0
   private order = 0
+  private hasTitle = false
   constructor(private provider: Provider, private sid: string, private fallback: number) {
     this.turn = `${provider}:${sid}:initial`
   }
@@ -48,6 +62,11 @@ export class TranscriptParser {
     const emitModel = (value: unknown) => {
       const model = mask(str(value).trim()).replace(/\s+/g, ' ').slice(0, 64)
       if (model) emit({ kind: 'model', turn: this.turn, at, model })
+    }
+    const emitTitle = (raw: string) => {
+      if (this.hasTitle) return
+      const title = cleanPromptTitle(raw)
+      if (title) { this.hasTitle = true; emit({ kind: 'title', turn: this.turn, at, title }) }
     }
     const think = (id: string, content: string) => {
       const note = mask(content.trim())
@@ -88,7 +107,7 @@ export class TranscriptParser {
     }
 
     if (this.provider === 'agy') {
-      if (row.type === 'USER_INPUT') boundary()
+      if (row.type === 'USER_INPUT') { boundary(); emitTitle(text(row.content)) }
       if (row.type === 'PLANNER_RESPONSE') {
         const index = typeof row.step_index === 'number' || /^\d{1,20}$/.test(str(row.step_index)) ? row.step_index : `@${offset}`
         const step = `${prefix}:s${index}`
@@ -109,8 +128,10 @@ export class TranscriptParser {
       }
     } else if (this.provider === 'codex') {
       if (row.type === 'event_msg' && p.type === 'task_started') boundary()
+      if (row.type === 'event_msg' && p.type === 'user_message') emitTitle(str(p.message))
       if (row.type === 'turn_context') emitModel(p.model)
       if (row.type !== 'response_item') return
+      if (p.type === 'message' && p.role === 'user') emitTitle(text(p.content))
       if (p.type === 'reasoning') think(`${prefix}:${str(p.id).slice(0,160) || `@${offset}`}:think`, text(p.summary))
       if (p.type === 'function_call' || p.type === 'custom_tool_call') call(p.call_id, p.name, json(p.arguments ?? p.input))
       if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
@@ -124,7 +145,7 @@ export class TranscriptParser {
       const role = claude ? row.type : msg.role, blocks = list(msg.content)
       if (role === 'user') {
         const results = blocks.filter(b => b.type === 'tool_result')
-        if (!results.length) boundary()
+        if (!results.length) { boundary(); emitTitle(text(msg.content)) }
         for (const b of results) result(b.tool_use_id, b, text(b.content))
       } else if (role === 'assistant') {
         emitModel(msg.model)
