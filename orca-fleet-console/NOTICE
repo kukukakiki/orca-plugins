@@ -1,0 +1,9 @@
+Fleet Console · Orca plugin
+Copyright (c) 2026 kukukakiki
+Licensed under the MIT License (see LICENSE).
+
+Agent avatars adapted from Vivid Activity Trace (orca-activity-trace).
+Brand logo path data in src/panel/icons.ts (AVATAR_PATHS: Antigravity,
+Claude, Codex, Gemini and others) is used only to identify third-party products.
+All trademarks and brand names belong to their respective owners; this project is
+not affiliated with, sponsored by or endorsed by them.

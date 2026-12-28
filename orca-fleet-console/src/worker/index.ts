@@ -3,8 +3,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { JumpResult } from '../protocol'
 import { strings } from '../core/i18n'
 import { Ledger, entryKeyFor } from '../core/ledger'
-import { defaultViewSpec, normalizeView, type ConsoleSnapshot } from '../core/model'
-import { project } from '../core/project'
+import type { ConsoleSnapshot } from '../core/model'
+import { jumpTarget, project } from '../core/project'
 import { WorkspaceRegistry } from './registry'
 import { LedgerStore } from './storage'
 import { SnapshotSync } from './sync'
@@ -19,33 +19,37 @@ export async function deactivate() {
 
 export default function activate(orca: OrcaWorkerApi) {
   const { host, panels, events, commands } = orca
-  const registry = new WorkspaceRegistry()
   const store = new LedgerStore(orca.storage, () => publish())
   const epoch = `${Date.now()}-${Math.random()}`
   let ledger = new Ledger()
   let settings: Record<string, JsonValue> = {}
-  let view = defaultViewSpec()
+  let registry = new WorkspaceRegistry(ledger)
+  const confirmedMissing = new Set<string>()
+  let context: HostResult<'workspace.readContext'> = null
   let locale = 'en'
   let focused: string | null = null
   let revision = 0
   let partial = true
   let truncated = false
   let stopped = false
-  let coldKeys: string[] = []
   let loaded = false
+  let historyTimer: ReturnType<typeof setTimeout> | undefined
+  let nextHistory = 0
+  let catalogTimer: ReturnType<typeof setTimeout> | undefined
+  let nextCatalog = 0
   let undoTimer: ReturnType<typeof setTimeout> | undefined
   let ready!: () => void
   const initialized = new Promise<void>(resolve => { ready = resolve })
   let hydrating: Promise<void> | undefined
   const changed = new Set<string>()
   const removed = new Set<string>()
-  const saveNow = () => store.saveNow(ledger, view, registry.directory().sessions)
+  const saveNow = () => store.saveNow(ledger, registry.directory().sessions)
 
   function snapshot(): ConsoleSnapshot {
     const generatedAt = Date.now()
     return {
-      ...project(ledger.all(), view, registry.directory(), {
-        locale, focusedWorkspaceId: focused,
+      ...project(ledger.all(), registry.directory(), {
+        locale, focusedWorkspaceId: focused, confirmedMissing,
         maxRecent: typeof settings.showRecentCount === 'number' ? settings.showRecentCount : 10
       }),
       epoch, revision: ++revision, generatedAt, partial, truncated,
@@ -89,10 +93,41 @@ export default function activate(orca: OrcaWorkerApi) {
     return result
   }
 
+  const history = () => host.call('agent.listSessions', { limit: 200 }).catch(() => null)
+
+  function requestTitles() {
+    if (historyTimer !== undefined) return
+    const delay = nextHistory - Date.now()
+    if (delay > 0) {
+      historyTimer = setTimeout(() => { historyTimer = undefined; requestTitles() }, delay)
+      return
+    }
+    nextHistory = Date.now() + 10_000
+    void history().then(result => {
+      if (stopped || !result) return
+      registry.applyHistory(result)
+      eventChanged()
+    })
+  }
+
+  function scheduleCatalogSync() {
+    if (stopped || hydrating || catalogTimer !== undefined) return
+    const delay = nextCatalog - Date.now()
+    if (delay > 0) {
+      catalogTimer = setTimeout(() => { catalogTimer = undefined; scheduleCatalogSync() }, delay)
+      return
+    }
+    nextCatalog = Date.now() + 5_000
+    void refresh()
+  }
+
   async function hydrate(cold: boolean) {
+    clearTimeout(catalogTimer)
+    catalogTimer = undefined
     changed.clear()
     removed.clear()
-    const [saved, prefs, projects, list, context] = await Promise.all([
+    confirmedMissing.clear()
+    const [saved, prefs, projects, list, ctx] = await Promise.all([
       cold ? store.load() : null,
       orca.settings.get().catch(() => settings),
       host.call('project.list').catch(() => null),
@@ -103,16 +138,25 @@ export default function activate(orca: OrcaWorkerApi) {
     settings = prefs
     if (saved) {
       ledger = Ledger.fromEntries(saved.entries)
-      view = saved.hasView ? saved.view : normalizeView({ groupBy: settings.defaultView })
-      for (const meta of saved.recent) if (ledger.get(meta.key)) registry.remember(meta)
+      registry = new WorkspaceRegistry(ledger)
+      for (const meta of saved.recent) {
+        const entry = ledger.get(meta.key)
+        if (entry) registry.remember({ ...meta, workspaceListId: entry.workspaceListId })
+      }
     }
     loaded = true
-    coldKeys = ledger.all().map(e => e.key)
+    context = ctx
     partial = true
     truncated = !list || list.truncated || !!list.statusTruncated || !projects || projects.truncated
-    if (list) registry.applyList(list.workspaces.filter(w => !removed.has(w.id)), projects?.projects ?? [])
+    if (list) {
+      registry.applyList(list.workspaces.filter(w => !removed.has(w.id)), projects?.projects ?? [])
+      for (const key of changed) {
+        const entry = ledger.get(key)
+        if (entry?.terminalId) registry.claim(entry)
+      }
+    }
     focused = registry.focus(context)
-    const order = registry.hydrateOrder(ledger)
+    const order = registry.hydrateOrder()
     for (const [id, state] of Object.entries(registry.statuses())) ledger.ensureFallback(id, state, Date.now())
     publish(true)
     ready()
@@ -123,22 +167,44 @@ export default function activate(orca: OrcaWorkerApi) {
         if (stopped) return
         const runtime = registry.get(workspaceId)
         if (!runtime) continue
-        const result = await host.call('agents.list', { workspaceId }).catch(() => null)
+        const [result, terminals] = await Promise.all([
+          host.call('agents.list', { workspaceId }).catch(() => null),
+          runtime.status.terminalCount || (runtime.status.state && runtime.status.state !== 'inactive')
+            ? host.call('terminal.list', { workspaceId }).catch(() => null) : null
+        ])
         if (stopped || removed.has(workspaceId)) continue
+        if (terminals?.truncated || (terminals === null && runtime.status.terminalCount)) truncated = true
+        for (const t of terminals?.terminals ?? []) registry.bindTerminal(t.id, workspaceId)
         if (!result) { truncated = true; continue }
-        const agents = result.agents.filter(a => !changed.has(entryKeyFor(a) ?? ''))
+        for (const a of result.agents) {
+          if (a.terminalId) registry.bindTerminal(a.terminalId, workspaceId)
+          const previous = a.sessionId && ledger.get('s:' + a.sessionId)
+          if (previous && !registry.has(previous.workspaceListId)) registry.alias(previous.workspaceListId, workspaceId)
+        }
+        const agents = result.agents.filter(a => !changed.has(entryKeyFor(a) ?? '') &&
+          !(a.terminalId && changed.has(registry.owner(a.terminalId) ?? '')))
         ledger.applyAgentList(workspaceId, agents, Date.now(), {
           demoteMissing: !ledger.sessionEntries(workspaceId).some(e => changed.has(e.key))
         })
-        for (const agent of agents) {
+        for (const agent of result.agents) {
           const key = entryKeyFor(agent)
-          if (key) registry.remember({ key, workspaceListId: workspaceId, agent: agent.agent, title: agent.title, taskTitle: agent.task?.title })
+          if (!key) continue
+          const e = ledger.get(key) ?? ledger.sessionEntries(workspaceId).find(e => agent.terminalId && e.terminalId === agent.terminalId)
+          if (!e) continue
+          if (agent.terminalId && !changed.has(e.key)) registry.claim(e)
+          const prev = registry.session(e.key)
+          registry.remember({ ...prev, key: e.key, workspaceListId: e.workspaceListId, agent: agent.agent ?? prev?.agent ?? null,
+            title: (changed.has(e.key) && prev?.title) || agent.title, taskTitle: agent.task?.title })
         }
         runtime.hydrated = true
       }
     }
-    await Promise.all(Array.from({ length: 4 }, consume))
+    clearTimeout(historyTimer)
+    historyTimer = undefined
+    const [sessions] = await Promise.all([history(), ...Array.from({ length: 4 }, consume)])
     if (stopped) return
+    if (sessions) registry.applyHistory(sessions)
+    focused = registry.focus(context)
     if (!truncated) ledger.pruneExpired(Date.now())
     partial = false
     store.scheduleSave(saveNow)
@@ -153,52 +219,64 @@ export default function activate(orca: OrcaWorkerApi) {
   const opening = new Set<string>()
   async function jump(key: string): Promise<JumpResult> {
     await initialized
-    const entry = ledger.get(key)
+    let entry = ledger.get(key)
     if (!entry) return { ok: false, reason: 'not_found' }
-    const { state, finishedAt, workspaceListId, terminalId } = entry
+    let target = jumpTarget(entry, registry.directory())
+    if (target === 'unresolved') {
+      if (confirmedMissing.has(key)) return { ok: false, reason: 'workspace_missing' }
+      await (hydrating ?? refresh())
+      entry = ledger.get(key)
+      if (!entry) return { ok: false, reason: 'not_found' }
+      target = jumpTarget(entry, registry.directory())
+      if (target === 'unresolved') return { ok: false, reason: 'workspace_missing' }
+    }
+    const { workspaceListId, state, finishedAt, terminalId } = entry
     let hit = false
     opening.add(workspaceListId)
     try {
-      if (terminalId) {
+      if (target === 'terminal' && terminalId) {
         const terminal = await host.call('terminal.focus', { terminalId }).catch(() => null)
-        hit = terminal?.focused === true
+        hit = terminal?.focused === true && entry.terminalId === terminalId
       }
       if (!hit) {
-        if (!registry.has(workspaceListId)) return { ok: false, reason: 'workspace_missing' }
-        const opened = await host.call('workspace.open', { workspaceId: workspaceListId }).catch(() => null)
-        if (!opened?.opened) return { ok: false, reason: 'open_failed' }
+        const ids = registry.openIds(entry.workspaceListId)
+        if (!ids.length) return { ok: false, reason: 'workspace_missing' }
+        let opened = false
+        for (const workspaceId of ids) {
+          const result = await host.call('workspace.open', { workspaceId }).catch(() => null)
+          if (result?.opened) { opened = true; break }
+        }
+        if (!opened) return { ok: false, reason: 'open_failed' }
       }
     } finally {
       opening.delete(workspaceListId)
     }
-    // A new result may have arrived while the host moved focus.
-    const markedRead = state === 'finished_unseen' && ledger.get(entry.key) === entry && entry.finishedAt === finishedAt &&
-      ledger.markRead(entry.key, Date.now())
+    // Opening a workspace does not prove the requested session is in view.
+    const markedRead = (hit || key.startsWith('w:')) && state === 'finished_unseen' &&
+      ledger.get(key) === entry && entry.state === state && entry.finishedAt === finishedAt && ledger.markRead(key, Date.now())
     if (markedRead) await commit(true)
-    return { ok: true, method: hit ? 'terminal' : 'workspace', ...(!hit && terminalId ? { fallback: true } : {}), markedRead }
+    return { ok: true, method: hit ? 'terminal' : 'workspace', markedRead }
   }
 
   let lastNeeds: string | undefined
-  async function jumpNext(unreadOnly: boolean) {
+  async function jumpNext() {
     await initialized
-    const t = strings(locale)
-    if (partial) {
-      const key = coldKeys.find(k => ledger.get(k)?.state === 'finished_unseen' || (!unreadOnly && ledger.get(k)?.state === 'needs_you'))
-      return key ? jump(key) : t.syncingHint
-    }
-    const { buckets } = project(ledger.all(), defaultViewSpec(), registry.directory(), { locale, maxPerBucket: ledger.size })
-    const needs = buckets.find(b => b.state === 'needs_you')?.items ?? []
-    if (!unreadOnly && needs.length) {
-      const next = needs[needs.findIndex(r => r.key === lastNeeds) + 1] ?? needs[0]
+    const { buckets } = project(ledger.all(), registry.directory(), { locale, maxPerBucket: ledger.size })
+    for (const b of buckets) {
+      if (b.id !== 'needs_you' && b.id !== 'finished_unseen') continue
+      const rows = b.items.filter(r => r.target !== 'unresolved')
+      if (!rows.length) continue
+      if (b.id === 'finished_unseen') return jump(rows[0].key)
+      const next = rows[rows.findIndex(r => r.key === lastNeeds) + 1] ?? rows[0]
       lastNeeds = next.key
       return jump(next.key)
     }
-    const unread = buckets.find(b => b.state === 'finished_unseen')?.items[0]
-    return unread ? jump(unread.key) : t.empty
+    return partial ? strings(locale).syncingHint : strings(locale).empty
   }
 
   function markAll() {
-    const { count } = ledger.markAllRead(Date.now())
+    const directory = registry.directory()
+    const { count } = ledger.markAllRead(Date.now(), e => jumpTarget(e, directory) !== 'unresolved')
     if (count) {
       clearTimeout(undoTimer)
       undoTimer = setTimeout(() => { ledger.undoSnapshot = null; publish() }, 60_000)
@@ -211,6 +289,7 @@ export default function activate(orca: OrcaWorkerApi) {
     const id = registry.focus(context)
     const previous = focused
     focused = id
+    if (id && !registry.has(id)) scheduleCatalogSync()
     publish()
     if (previous === id) return
     const version = ++focusVersion
@@ -223,9 +302,10 @@ export default function activate(orca: OrcaWorkerApi) {
     if (stopped || Date.now() >= deadline || focused !== id || version !== focusVersion || settings.autoReadOnFocus !== true || result?.agents.length !== 1) return
     const [agent] = result.agents
     const key = entryKeyFor(agent)
-    if (!key || agent.state !== 'done' || !before.has(key)) return
+    if (!key || agent.state !== 'done' || !before.has(key) || !agent.terminalId ||
+        !context?.terminals.some(t => t.id === agent.terminalId)) return
     const entry = ledger.get(key)
-    if (entry?.outcome === 'success' && entry.finishedAt === before.get(key) &&
+    if (entry?.outcome === 'success' && entry.terminalId === agent.terminalId && entry.finishedAt === before.get(key) &&
         agent.stateStartedAt <= (entry.finishedAt ?? 0) && ledger.markRead(key, Date.now(), 'focus')) eventChanged()
   }
 
@@ -233,21 +313,27 @@ export default function activate(orca: OrcaWorkerApi) {
     events.on('agent.status.changed', async ev => {
       await initialized
       if (stopped) return
-      const workspaceListId = registry.alias(ev.workspaceId, ev.workspaceListId)
+      const workspaceListId = registry.resolve(ev.workspaceId, ev.workspaceListId, ev.terminalId, ev.sessionId)
       if (!workspaceListId) return
       const entry = ledger.applyAgentStatus({ ...ev, workspaceListId, outcome: ev.mainAgent?.outcome,
         stateStartedAt: ev.mainAgent?.stateStartedAt }, Date.now())
       if (!entry) return
       if (hydrating) changed.add(entry.key)
+      confirmedMissing.delete(entry.key)
+      if (ev.terminalId) registry.claim(entry)
       const prev = registry.session(entry.key)
-      registry.remember({ ...prev, key: entry.key, workspaceListId, title: ev.title ?? prev?.title ?? null, agent: prev?.agent ?? null })
+      const meta = { ...prev, key: entry.key, workspaceListId, title: ev.title ?? prev?.title ?? null, agent: prev?.agent ?? null }
+      registry.remember(meta)
+      if (!registry.has(workspaceListId)) scheduleCatalogSync()
+      if (entry.sessionId && !meta.historyTitle) requestTitles()
       eventChanged()
     }),
     events.on('workspace.changed', async ev => {
       await initialized
-      if (!stopped) await focusChanged(ev.context)
+      if (!stopped) { context = ev.context; await focusChanged(context) }
     }),
     events.on('workspace.created', async ev => {
+      await initialized
       registry.alias(ev.workspaceId, ev.workspaceListId)
       await hydrating
       if (!stopped) await refresh()
@@ -262,10 +348,9 @@ export default function activate(orca: OrcaWorkerApi) {
       ledger.removeWorkspace(id)
       eventChanged()
     }),
-    orca.settings.onDidChange(async ({ key }) => {
+    orca.settings.onDidChange(async () => {
       await initialized
       settings = await orca.settings.get().catch(() => settings)
-      if (key === 'defaultView') view = { ...view, groupBy: settings.defaultView === 'project' ? 'project' : 'session' }
       eventChanged()
     }),
     panels.handle('console.sync', async input => {
@@ -276,15 +361,11 @@ export default function activate(orca: OrcaWorkerApi) {
       }
       return snapshot()
     }),
-    panels.handle('console.setView', async patch => {
-      await initialized
-      view = normalizeView(patch, view)
-      await saveNow()
-      return publish()
-    }),
     panels.handle('console.jump', ({ key }) => jump(key)),
     panels.handle('console.markRead', async ({ key }) => {
       await initialized
+      const e = ledger.get(key)
+      if (!e || jumpTarget(e, registry.directory()) === 'unresolved') return { ok: false }
       return commit({ ok: ledger.markRead(key, Date.now()) })
     }),
     panels.handle('console.markAllRead', async () => { await initialized; return markAll() }),
@@ -293,26 +374,37 @@ export default function activate(orca: OrcaWorkerApi) {
       clearTimeout(undoTimer)
       return commit({ restored: ledger.undoMarkAll(Date.now()) })
     }),
-    panels.handle('console.dismiss', async ({ key }) => {
-      await initialized
-      return commit({ ok: ledger.dismiss(key, Date.now()) })
-    }),
-    panels.handle('console.dismissAllNeeds', async () => {
-      await initialized
-      return commit({ count: ledger.dismissAllNeeds(Date.now()) })
-    }),
     panels.handle('console.remove', async ({ key }) => {
       await initialized
-      if (hydrating) changed.add(key)
+      const e = ledger.get(key)
+      if (!e || partial || truncated || !confirmedMissing.has(key) ||
+          jumpTarget(e, registry.directory()) !== 'unresolved') return { ok: false }
+      confirmedMissing.delete(key)
       return commit({ ok: ledger.remove(key) })
     }),
-    panels.handle('console.refresh', async () => { await refresh(); return { ok: !truncated } }),
-    commands.register('fleet-console.jumpNext', () => jumpNext(false)),
-    commands.register('fleet-console.jumpNextUnread', () => jumpNext(true)),
+    panels.handle('console.refresh', async () => {
+      await initialized
+      if (hydrating) await hydrating
+      const before = registry.directory()
+      const missing = ledger.all().filter(e => jumpTarget(e, before) === 'unresolved')
+      await refresh()
+      if (!truncated) {
+        const after = registry.directory()
+        for (const { key } of missing) {
+          const e = ledger.get(key)
+          if (e && !changed.has(key) && jumpTarget(e, after) === 'unresolved') confirmedMissing.add(key)
+        }
+        publish(true)
+      }
+      return { ok: !truncated }
+    }),
+    commands.register('fleet-console.jumpNext', jumpNext),
     commands.register('fleet-console.markAllRead', async () => { await initialized; return markAll() })
   ]
   stop = async () => {
     stopped = true
+    clearTimeout(historyTimer)
+    clearTimeout(catalogTimer)
     clearTimeout(undoTimer)
     sync.dispose()
     for (const sub of subscriptions) sub.dispose()

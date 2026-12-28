@@ -1,5 +1,5 @@
 /**
- * Worker → panel push coalescing (SPEC 5/6.3): 150ms merge window, and payloads over
+ * Worker → panel push coalescing (SPEC 6): 150ms merge window, and payloads over
  * 200 KiB degrade to a `console.invalidate` hint so the panel pulls with `console.sync`.
  */
 import type { ConsoleSnapshot, ConsoleCounts } from '../core/model'

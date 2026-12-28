@@ -119,16 +119,16 @@ test('undo expires at 60s and subsequent empty batch does not replace it', () =>
   assert.equal(l.undoMarkAll(60002), 0)
 })
 
-test('dismiss targets only attention items and dismissAllNeeds leaves unread intact', () => {
+test('one manual action handles both attention states; batch never dismisses needs', () => {
   const l = new Ledger()
   emit(l, 'waiting', 1)
-  emit(l, 'done', 1, undefined, 'two')
-  emit(l, 'working', 1, undefined, 'three')
-  assert(!l.markRead('s:one', 2))
-  assert.equal(l.dismissAllNeeds(2), 1)
-  assert(l.dismiss('s:two', 3))
-  assert(!l.dismiss('s:three', 3))
-  assert.equal(l.get('s:one')?.readBy, 'user')
+  emit(l, 'working', 2, undefined, 'two')
+  emit(l, 'done', 3, undefined, 'three')
+  assert.equal(l.markAllRead(4).count, 1)
+  assert(l.markRead('s:one', 5))
+  assert(!l.markRead('s:two', 6))
+  assert.equal(l.undoMarkAll(7), 1)
+  assert(l.markRead('s:three', 8))
 })
 
 test('seven days is inclusive; expiry never drops an unread or waiting session', () => {
@@ -140,4 +140,40 @@ test('seven days is inclusive; expiry never drops an unread or waiting session',
   assert.equal(l.pruneExpired(604800002), 0)
   assert.equal(l.pruneExpired(604800003), 1)
   assert.equal(l.size, 2)
+})
+
+test('each status event renews activity without resetting elapsed time; listing does not renew it', () => {
+  const l = new Ledger()
+  const ev = { workspaceListId: 'w', state: 'working' as const, paneKey: 'p', receivedAt: 10, stateStartedAt: 3 }
+  l.applyAgentStatus(ev, 11)
+  const item = l.applyAgentStatus(ev, 21)!
+  l.applyAgentList('w', [ev], 24)
+  assert.equal(item.lastActivityAt, 21)
+  assert.equal(item.stateStartedAt, 3)
+  const pulse = l.applyAgentStatus({ ...ev, stateStartedAt: undefined, receivedAt: 33 }, 34)!
+  assert.equal(pulse.stateStartedAt, 3)
+  assert.equal(pulse.lastActivityAt, 34)
+  assert.equal(l.applyAgentStatus({ ...ev, state: 'done' }, 37)?.lastActivityAt, 37)
+})
+
+test('rekey merges fallback duplicates, preserving waiting and prior unseen', () => {
+  const l = new Ledger()
+  l.ensureFallback('old', { unread: true }, 1)
+  l.ensureFallback('new', { state: 'permission' }, 2)
+  l.rekeyWorkspace('old', 'new')
+  assert.equal(l.size, 1)
+  assert.equal(l.get('w:new')?.state, 'needs_you')
+  assert.equal(l.get('w:new')?.priorUnseen?.finishedAt, 1)
+  assert(!l.get('w:old'))
+})
+
+test('a new terminal owner invalidates the old owner with or without explicit null', () => {
+  const l = new Ledger()
+  const a = { terminalId: 't', sessionId: 'a', state: 'done' as const }
+  l.applyAgentList('ws', [a], 1)
+  l.applyAgentList('ws', [{ ...a, terminalId: null }], 2)
+  assert(!l.get('s:a')?.terminalId)
+  l.applyAgentList('ws', [a, { ...a, sessionId: 'b' }], 3)
+  assert(!l.get('s:a')?.terminalId)
+  assert.equal(l.get('s:b')?.terminalId, 't')
 })

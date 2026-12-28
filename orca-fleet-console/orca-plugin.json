@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "fleet-console",
   "name": "Fleet Console",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Mission control inbox for running, needs-attention, and finished-unread agent sessions across all workspaces.",
   "author": { "name": "kukukakiki" },
   "license": "MIT",
@@ -14,6 +14,7 @@
     { "kind": "workspace:read" },
     { "kind": "workspace:write" },
     { "kind": "agent:read" },
+    { "kind": "history:read" },
     { "kind": "storage:own" },
     { "kind": "settings:own" }
   ],
@@ -37,13 +38,11 @@
     "commands": [
       { "id": "fleet-console.toggle", "title": "Fleet Console: Toggle right sidebar", "action": "sidebar.right.toggle", "when": "global" },
       { "id": "fleet-console.jumpNext", "title": "Fleet Console: Jump to next needing attention", "when": "global" },
-      { "id": "fleet-console.jumpNextUnread", "title": "Fleet Console: Jump to next unread finished session", "when": "global" },
       { "id": "fleet-console.markAllRead", "title": "Fleet Console: Mark all finished sessions as read", "when": "global" }
     ],
     "keybindings": [
       { "key": "Mod+Alt+U", "command": "fleet-console.toggle", "when": "global" },
-      { "key": "Mod+Alt+N", "command": "fleet-console.jumpNext", "when": "global" },
-      { "key": "Mod+Alt+Shift+N", "command": "fleet-console.jumpNextUnread", "when": "global" }
+      { "key": "Mod+Alt+N", "command": "fleet-console.jumpNext", "when": "global" }
     ],
     "statusBarItems": [
       {
@@ -55,11 +54,9 @@
       }
     ],
     "settings": [
-      { "key": "defaultView", "title": "Default view", "type": "string", "default": "inbox", "enum": ["inbox", "project"] },
       { "key": "autoReadOnFocus", "title": "Auto-mark successful single-agent workspace read on focus", "type": "boolean", "default": false },
       { "key": "hideIdleStatusBar", "title": "Hide status bar badge when nothing needs attention", "type": "boolean", "default": false },
-      { "key": "showRecentCount", "title": "Max recent read items", "type": "integer", "default": 10, "minimum": 0, "maximum": 50 },
-      { "key": "density", "title": "Row density", "type": "string", "default": "compact", "enum": ["compact", "standard"] }
+      { "key": "showRecentCount", "title": "Max recent read items", "type": "integer", "default": 10, "minimum": 0, "maximum": 50 }
     ]
   }
 }

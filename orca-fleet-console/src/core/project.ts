@@ -1,43 +1,20 @@
-/**
- * Pure projection: ledger entries + directory metadata → console view (SPEC 3 / 6.2).
- * No I/O, no state: all sorting, deduping, bucket caps and hashing happen here so both
- * the worker and the tests can trust identical output. The panel only renders.
- */
-import type {
-  AttentionState,
-  ConsoleBucket,
-  ConsoleCounts,
-  ConsoleSnapshot,
-  DirectorySnapshot,
-  LedgerEntry,
-  ProjectedRow,
-  SessionMeta,
-  ViewSpec,
-  WorkspaceDirectoryEntry
-} from './model'
+import type { AttentionState, ConsoleBucket, DirectorySnapshot, LedgerEntry, ProjectedRow, JumpTarget } from './model'
 import { emptyCounts } from './model'
 import { strings, type Strings } from './i18n'
-
-export type ProjectedView = Omit<
-  ConsoleSnapshot,
-  'epoch' | 'revision' | 'generatedAt' | 'partial' | 'hydratedWorkspaces' | 'totalWorkspaces' | 'truncated' | 'storageDegraded' | 'canUndoMarkAll'
->
 
 export interface ProjectOptions {
   locale: string
   focusedWorkspaceId?: string | null
-  maxPerBucket?: number // default 20
-  maxRecent?: number // settings.showRecentCount, default 10
+  maxPerBucket?: number
+  maxRecent?: number
+  confirmedMissing?: ReadonlySet<string>
 }
-
-const DEFAULT_MAX_PER_BUCKET = 20
-const DEFAULT_MAX_RECENT = 10
 
 const BUCKET_ORDER: AttentionState[] = ['needs_you', 'finished_unseen', 'running', 'acknowledged']
 
-function reasonTextFor(entry: LedgerEntry, t: Strings): string {
+function reasonTextFor(entry: LedgerEntry, t: Strings, permission = false): string {
   if (entry.state === 'needs_you') {
-    if (entry.reason === 'permission') return t.reasonPermission
+    if (permission || entry.reason === 'permission') return t.reasonPermission
     if (entry.reason === 'unread') return t.reasonUnread
     return t.reasonNeeds
   }
@@ -58,94 +35,38 @@ function sinceAtOf(entry: LedgerEntry): number {
   return entry.acknowledgedAt ?? entry.finishedAt ?? entry.firstSeenAt
 }
 
-function dedupe(value: string | null | undefined, against: string): string | null {
-  const v = (value ?? '').trim()
-  if (!v || v === against) return null
-  return v
+function label(value?: string | null) {
+  const text = value?.trim()
+  return !text || /^(?:identity:|wt2:|folder:|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|::))/i.test(text)
+    ? null : text
 }
 
-function workspaceFallback(workspaceListId: string): WorkspaceDirectoryEntry {
-  return {
-    workspaceListId,
-    name: workspaceListId,
-    projectName: null,
-    projectId: null,
-    branch: null,
-    hostId: null,
-    hiddenProject: false
-  }
+export function jumpTarget(entry: LedgerEntry, directory: DirectorySnapshot): JumpTarget {
+  if (entry.terminalId && directory.terminalOwners?.get(entry.terminalId) === entry.key) return 'terminal'
+  return Object.hasOwn(directory.workspaces, entry.workspaceListId) ? 'workspace' : 'unresolved'
 }
 
-export function buildRow(
-  entry: LedgerEntry,
-  directory: DirectorySnapshot,
-  opts: ProjectOptions,
-  t: Strings
-): ProjectedRow {
-  const ws = directory.workspaces[entry.workspaceListId] ?? workspaceFallback(entry.workspaceListId)
-  const meta: SessionMeta | undefined = directory.sessions[entry.key]
-  const workspaceName = ws.name
+function buildRow(entry: LedgerEntry, directory: DirectorySnapshot, opts: ProjectOptions, t: Strings): ProjectedRow {
+  const id = entry.workspaceListId
+  const ws = directory.workspaces[id]
+  const meta = directory.sessions[entry.key]
+  const fallback = directory.displayNames && Object.hasOwn(directory.displayNames, id) ? directory.displayNames[id] : null
+  const workspaceName = label(ws?.name) ?? label(fallback) ?? label(ws?.basename) ?? t.workspace
+  const projectName = label(ws?.projectName)
+  const target = jumpTarget(entry, directory)
   return {
-    key: entry.key,
-    kind: entry.kind,
-    bucket: entry.state,
-    workspaceListId: entry.workspaceListId,
-    workspaceName,
-    projectName: dedupe(ws.projectName, workspaceName),
-    branch: ws.branch ?? null,
-    agent: meta?.agent ?? null,
-    title: dedupe(meta?.title, workspaceName) ?? dedupe(meta?.taskTitle, workspaceName),
-    state: entry.state,
-    ...(entry.outcome !== undefined ? { outcome: entry.outcome } : {}),
-    reasonText: reasonTextFor(entry, t),
+    key: entry.key, workspaceName, projectName: projectName === workspaceName ? null : projectName,
+    branch: label(ws?.branch) ?? label(meta?.branch), agent: label(meta?.agent),
+    title: label(meta?.taskTitle) ?? label(meta?.historyTitle) ?? label(meta?.title) ?? workspaceName,
+    state: entry.state, ...(entry.outcome ? { outcome: entry.outcome } : {}),
+    reasonText: reasonTextFor(entry, t, ws?.permission),
     sinceAt: sinceAtOf(entry),
-    isFocusedWorkspace: entry.workspaceListId === opts.focusedWorkspaceId,
-    isRemote: ws.hostId != null && ws.hostId !== 'local',
-    isHiddenProject: ws.hiddenProject,
-    canJumpTerminal: entry.terminalId != null && entry.key !== `w:${entry.workspaceListId}`,
-    canJumpWorkspace: Object.hasOwn(directory.workspaces, entry.workspaceListId)
+    isFocusedWorkspace: id === opts.focusedWorkspaceId,
+    isRemote: !!ws?.hostId && ws.hostId !== 'local', isHiddenProject: !!ws?.hiddenProject,
+    target, canRemove: target === 'unresolved' && !!opts.confirmedMissing?.has(entry.key),
+    ...(ws?.terminalCount != null ? { terminalCount: ws.terminalCount } : {}),
+    ...(meta?.history ? { history: meta.history } : {})
   }
-}
-
-function sortBucket(state: AttentionState, rows: ProjectedRow[]): ProjectedRow[] {
-  return rows.sort((a, b) => {
-    const hidden = Number(a.isHiddenProject) - Number(b.isHiddenProject)
-    const failure = state === 'finished_unseen' ? Number(b.outcome === 'failure') - Number(a.outcome === 'failure') : 0
-    const time = state === 'needs_you' ? a.sinceAt - b.sinceAt : b.sinceAt - a.sinceAt
-    return hidden || failure || time || a.key.localeCompare(b.key)
-  })
-}
-
-function bucketOf(state: AttentionState, all: ProjectedRow[], limit: number, t: Strings): ConsoleBucket {
-  const sorted = sortBucket(state, all)
-  const items = sorted.slice(0, limit)
-  return {
-    id: state,
-    title: state === 'needs_you' ? t.bucketNeeds : state === 'finished_unseen' ? t.bucketUnread : state === 'running' ? t.bucketRunning : t.bucketRecent,
-    state,
-    count: items.length,
-    totalCount: sorted.length,
-    items
-  }
-}
-
-function projectByProject(rows: ProjectedRow[], directory: DirectorySnapshot, limit: number, t: Strings): ConsoleBucket[] {
-  const groups = new Map<string, ProjectedRow[]>()
-  for (const row of rows) {
-    const name = directory.workspaces[row.workspaceListId]?.projectName || ''
-    const list = groups.get(name)
-    if (list) list.push(row)
-    else groups.set(name, [row])
-  }
-  return [...groups].sort(([a], [b]) => (a || t.ungrouped).localeCompare(b || t.ungrouped)).map(([title, group]) => {
-    const items = group.slice(0, limit)
-    return { id: `project:${hashText(title)}`, title: title || t.ungrouped, count: items.length, totalCount: group.length, items }
-  })
-}
-
-/** Include all visible metadata and actions, but not revision or clock ticks. */
-export function hashView(view: ViewSpec, buckets: ConsoleBucket[], counts: ConsoleCounts, locale: string): string {
-  return hashText(JSON.stringify([locale, view, buckets, counts]))
 }
 
 function hashText(text: string): string {
@@ -158,53 +79,36 @@ function hashText(text: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0')
 }
 
-export function project(
-  entries: readonly LedgerEntry[], view: ViewSpec, directory: DirectorySnapshot, opts: ProjectOptions
-): ProjectedView {
+export function project(entries: readonly LedgerEntry[], directory: DirectorySnapshot, opts: ProjectOptions) {
   const t = strings(opts.locale)
-  const maxPerBucket = opts.maxPerBucket ?? DEFAULT_MAX_PER_BUCKET
-  const maxRecent = opts.maxRecent ?? DEFAULT_MAX_RECENT
-  const limits: Record<AttentionState, number> = {
-    needs_you: maxPerBucket,
-    finished_unseen: maxPerBucket,
-    running: maxPerBucket,
-    acknowledged: maxRecent
-  }
-
-  const withSessions = new Set(entries.filter(e => !e.key.startsWith('w:')).map(e => e.workspaceListId))
-  let rows = entries
-    .filter(e => e.kind === 'agent' && !(e.key.startsWith('w:') && withSessions.has(e.workspaceListId)))
-    .map(entry => buildRow(entry, directory, opts, t))
-
+  const titles = { needs_you: t.bucketNeeds, finished_unseen: t.bucketUnread, running: t.bucketRunning, acknowledged: t.bucketRecent }
   const counts = emptyCounts()
-  counts.total = rows.length
-  for (const row of rows) {
-    if (row.state === 'needs_you') counts.needsYou++
-    else if (row.state === 'finished_unseen') {
-      counts.unread++
-      if (row.outcome === 'failure') counts.unreadFailure++
-    } else if (row.state === 'running') counts.running++
-    else counts.recent++
+  const withSessions = new Set(entries.filter(e => !e.key.startsWith('w:')).map(e => e.workspaceListId))
+  const rows = entries.filter(e => !(e.key.startsWith('w:') && withSessions.has(e.workspaceListId)))
+    .map(e => buildRow(e, directory, opts, t))
+  const buckets: ConsoleBucket[] = []
+  for (const id of BUCKET_ORDER) {
+    const group = rows.filter(row => row.state === id)
+    if (!group.length) continue
+    counts.total += group.length
+    if (id === 'needs_you') counts.needsYou = group.length
+    if (id === 'finished_unseen') {
+      counts.unread = group.length
+      counts.unreadFailure = group.filter(r => r.outcome === 'failure').length
+    }
+    if (id === 'running') counts.running = group.length
+    if (id === 'acknowledged') counts.recent = group.length
+    const limit = id === 'acknowledged' ? opts.maxRecent ?? 10 : opts.maxPerBucket ?? 20
+    if (limit <= 0) continue
+    group.sort((a, b) => {
+      const hidden = Number(a.isHiddenProject) - Number(b.isHiddenProject)
+      const failure = id === 'finished_unseen' ? Number(b.outcome === 'failure') - Number(a.outcome === 'failure') : 0
+      const time = id === 'needs_you' ? a.sinceAt - b.sinceAt : b.sinceAt - a.sinceAt
+      return hidden || failure || time || a.key.localeCompare(b.key)
+    })
+    buckets.push({ id, title: titles[id], totalCount: group.length, items: group.slice(0, limit) })
   }
-
-  if (view.filterState !== 'all') rows = rows.filter((row) => row.bucket === view.filterState)
-
-  const inbox = BUCKET_ORDER
-    .filter(state => state !== 'acknowledged' || maxRecent > 0)
-    .map(state => bucketOf(state, rows.filter(r => r.bucket === state),
-      view.groupBy === 'project' && state !== 'acknowledged' ? rows.length : limits[state], t))
-    .filter(bucket => bucket.totalCount > 0)
-  const buckets = view.groupBy === 'project'
-    ? projectByProject(inbox.flatMap(bucket => bucket.items), directory, maxPerBucket, t)
-    : inbox
-  const rowsTruncated = buckets.some(bucket => bucket.count < bucket.totalCount) ||
-    inbox.some(bucket => bucket.count < bucket.totalCount)
-
-  return {
-    counts,
-    view,
-    viewHash: hashView(view, buckets, counts, opts.locale),
-    rowsTruncated,
-    buckets
-  }
+  const rowsTruncated = buckets.some(b => b.items.length < b.totalCount)
+  const viewHash = hashText(JSON.stringify([opts.locale, buckets, counts]))
+  return { counts, viewHash, rowsTruncated, buckets }
 }

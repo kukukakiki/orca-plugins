@@ -1,5 +1,5 @@
 /** Attention Ledger: pure state machine over LedgerEntry records (SPEC 4). */
-import type { AttentionState, EntryReason, LedgerEntry, Outcome, ReadBy } from './model'
+import type { LedgerEntry, Outcome, ReadBy } from './model'
 
 export type LiveState = 'working' | 'blocked' | 'waiting' | 'done'
 export type LiveOutcome =
@@ -85,6 +85,42 @@ export class Ledger {
     )
   }
 
+  /** Move workspace-scoped identities as well as the entries they own. */
+  rekeyWorkspace(from: string, to: string): void {
+    if (from === to) return
+    for (const e of this.entries.values()) if (e.workspaceListId === from) e.workspaceListId = to
+    const old = this.entries.get(`w:${from}`)
+    if (old) {
+      this.entries.delete(old.key)
+      const key = `w:${to}`
+      for (const item of this.undoSnapshot?.items ?? []) if (item.key === old.key) item.key = key
+      const current = this.entries.get(key)
+      old.key = key
+      if (!current) this.entries.set(key, old)
+      else this.mergeAttention(current, old)
+    }
+    this.promoteWorkspace(to, Date.now())
+  }
+
+  private mergeAttention(into: LedgerEntry, from: LedgerEntry) {
+    into.firstSeenAt = Math.min(into.firstSeenAt, from.firstSeenAt)
+    if (from.state === 'needs_you' && into.state !== 'needs_you') {
+      this.stashPrior(into, into.firstSeenAt)
+      into.state = 'needs_you'
+      into.stateStartedAt = from.stateStartedAt ?? from.firstSeenAt
+      into.acknowledgedAt = into.readBy = undefined
+      if (into.key.startsWith('w:')) into.reason = from.reason
+    }
+    const pending = from.state === 'finished_unseen'
+      ? { outcome: from.outcome ?? 'unconfirmed', finishedAt: from.finishedAt ?? from.firstSeenAt }
+      : from.priorUnseen
+    if (!pending) return
+    if (into.state === 'needs_you' || into.state === 'running') into.priorUnseen ??= pending
+    else if (into.state === 'acknowledged' || pending.finishedAt > (into.finishedAt ?? 0)) {
+      this.finish(into, pending.outcome, pending.finishedAt)
+    }
+  }
+
   /** Upgrade a temporary identity without creating a second attention item. */
   private resolve(agent: LiveAgent, workspaceListId: string, now: number, promote: boolean): LedgerEntry | null {
     const key = entryKeyFor(agent)
@@ -116,7 +152,12 @@ export class Ledger {
     }
     entry.workspaceListId = workspaceListId
     if (agent.sessionId) entry.sessionId = agent.sessionId
-    if (agent.terminalId) entry.terminalId = agent.terminalId
+    if (agent.terminalId) {
+      for (const other of this.entries.values()) {
+        if (other !== entry && other.terminalId === agent.terminalId) delete other.terminalId
+      }
+      entry.terminalId = agent.terminalId
+    } else if (agent.terminalId === null) delete entry.terminalId
     if (agent.paneKey) entry.paneKey = agent.paneKey
     return entry
   }
@@ -172,7 +213,10 @@ export class Ledger {
   applyAgentStatus(ev: AgentStatusEvent, now: number): LedgerEntry | null {
     const entry = this.resolve(ev, ev.workspaceListId, now, true)
     if (!entry) return null
-    const startedAt = ev.stateStartedAt ?? ev.receivedAt ?? now
+    entry.lastActivityAt = now
+    const unchanged = (ev.state === 'working' && entry.state === 'running') ||
+      ((ev.state === 'waiting' || ev.state === 'blocked') && entry.state === 'needs_you')
+    const startedAt = ev.stateStartedAt ?? (unchanged ? entry.stateStartedAt : undefined) ?? ev.receivedAt
     if (ev.state !== 'done') {
       this.active(entry, ev.state, startedAt)
     } else {
@@ -192,20 +236,18 @@ export class Ledger {
   /**
    * `agents.list` hydration/reconciliation: live state wins; a `done` with no prior record is
    * `unconfirmed`. With `demoteMissing`, ledger `running` entries whose agent vanished become
-   * `finished_unseen` + `unconfirmed` (SPEC 4.4 对账 #2); needs_you is never silently dropped.
+   * `finished_unseen` + `unconfirmed` (SPEC 4.3); needs_you is never silently dropped.
    */
   applyAgentList(
     workspaceListId: string,
     agents: readonly LiveAgent[],
     now: number,
-    opts?: { demoteMissing?: boolean; createUnseenForDone?: boolean }
+    opts?: { demoteMissing?: boolean }
   ): number {
     const seen = new Set<string>()
     for (const agent of agents) {
       const key = entryKeyFor(agent)
       if (!key) continue
-      if (agent.state === 'done' && opts?.createUnseenForDone === false &&
-          !this.entries.has(key) && !this.entries.has(`w:${workspaceListId}`)) continue
       const entry = this.resolve(agent, workspaceListId, now, agents.length === 1)
       if (!entry) continue
       seen.add(entry.key)
@@ -215,6 +257,8 @@ export class Ledger {
       if (agent.stateStartedAt != null && startedAt < known && entry.state !== 'running' && agent.state === 'done') continue
       if (entry.state === 'acknowledged' && (agent.stateStartedAt == null || startedAt <= known)) continue
       if (agent.state !== 'done') {
+        // A list snapshot does not count as an activity event.
+        if (startedAt > (entry.lastActivityAt ?? 0)) delete entry.lastActivityAt
         this.active(entry, agent.state, startedAt)
       } else if (entry.state !== 'finished_unseen' || (agent.stateStartedAt != null && startedAt > known)) {
         this.finish(entry, 'unconfirmed', startedAt)
@@ -222,8 +266,10 @@ export class Ledger {
     }
 
     if (opts?.demoteMissing) {
+      // The list is authoritative for this workspace only when no newer event raced it.
       for (const entry of this.entries.values()) {
         if (entry.workspaceListId !== workspaceListId || seen.has(entry.key)) continue
+        delete entry.terminalId
         if (entry.state === 'running') {
           this.finish(entry, entry.outcome ?? 'unconfirmed', entry.finishedAt ?? now)
         }
@@ -247,18 +293,13 @@ export class Ledger {
 
     if (sessions.length === 1) {
       const s = sessions[0]
+      this.mergeAttention(s, wEntry)
       s.firstSeenAt = Math.min(s.firstSeenAt, wEntry.firstSeenAt)
       if (s.state === 'finished_unseen') {
         if (!s.outcome) s.outcome = wEntry.outcome ?? 'unconfirmed'
         if (!s.finishedAt) s.finishedAt = wEntry.finishedAt ?? wEntry.stateStartedAt ?? wEntry.firstSeenAt
       } else if (s.state === 'needs_you' || s.state === 'running') {
         s.stateStartedAt = Math.min(s.stateStartedAt ?? now, wEntry.stateStartedAt ?? wEntry.firstSeenAt)
-        if (s.state === 'running' && wEntry.state === 'finished_unseen' && !s.priorUnseen) {
-          s.priorUnseen = {
-            outcome: wEntry.outcome ?? 'unconfirmed',
-            finishedAt: wEntry.finishedAt ?? wEntry.firstSeenAt
-          }
-        }
       }
     }
     this.entries.delete(wKey)
@@ -321,37 +362,18 @@ export class Ledger {
     return this.entries.get(wKey) ?? null
   }
 
-  /** Manual ✓ — only finished_unseen changes; needs_you must be dismissed or jumped (SPEC 4.3). */
   markRead(key: string, now: number, readBy: ReadBy = 'user'): boolean {
     const entry = this.entries.get(key)
-    if (!entry || entry.state !== 'finished_unseen') return false
+    if (!entry || (entry.state !== 'finished_unseen' && entry.state !== 'needs_you')) return false
     this.acknowledge(entry, now, readBy)
     return true
   }
 
-  dismiss(key: string, now: number): boolean {
-    const entry = this.entries.get(key)
-    if (!entry || (entry.state !== 'needs_you' && entry.state !== 'finished_unseen')) return false
-    this.acknowledge(entry, now, 'user')
-    return true
-  }
-
-  dismissAllNeeds(now: number): number {
-    let count = 0
-    for (const entry of this.entries.values()) {
-      if (entry.state === 'needs_you') {
-        this.acknowledge(entry, now, 'user')
-        count++
-      }
-    }
-    return count
-  }
-
   /** All finished_unseen → acknowledged, with one-level 60s undo snapshot (SPEC 4.3). */
-  markAllRead(now: number): { count: number; items: { key: string; finishedAt: number }[] } {
+  markAllRead(now: number, include: (e: LedgerEntry) => boolean = () => true): { count: number; items: { key: string; finishedAt: number }[] } {
     const items: { key: string; finishedAt: number }[] = []
     for (const entry of this.entries.values()) {
-      if (entry.state !== 'finished_unseen') continue
+      if (entry.state !== 'finished_unseen' || !include(entry)) continue
       items.push({ key: entry.key, finishedAt: entry.finishedAt ?? 0 })
       this.acknowledge(entry, now, 'user')
     }
@@ -410,13 +432,3 @@ export class Ledger {
     return removed
   }
 }
-
-export function reasonOf(entry: LedgerEntry): EntryReason | undefined {
-  return entry.reason
-}
-
-export function isFallbackKey(key: string, workspaceListId: string): boolean {
-  return key === `w:${workspaceListId}`
-}
-
-export type { AttentionState }

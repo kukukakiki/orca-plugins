@@ -1,5 +1,5 @@
 import type { Ledger } from '../core/ledger'
-import { normalizeView, type LedgerEntry, type SessionMeta, type ViewSpec } from '../core/model'
+import { type LedgerEntry, type SessionMeta } from '../core/model'
 
 export const LEDGER_KEY = 'ledger'
 export const LEDGER_RECENT_KEY = 'ledger.recent'
@@ -16,7 +16,6 @@ export interface LedgerPersistShape {
   v: 1
   lastCheckpointAt: number
   entries: LedgerEntry[]
-  view: ViewSpec
 }
 
 export function utf8Bytes(text: string): number {
@@ -43,7 +42,7 @@ function entryOf(raw: unknown): LedgerEntry | null {
   if (state !== 'running' && state !== 'needs_you' && state !== 'finished_unseen' && state !== 'acknowledged') return null
   const entry: LedgerEntry = { kind: 'agent', key, workspaceListId, state, firstSeenAt: timestamp(e.firstSeenAt) ?? 0 }
   for (const id of ['sessionId', 'terminalId', 'paneKey'] as const) if (typeof e[id] === 'string') entry[id] = e[id]
-  for (const at of ['stateStartedAt', 'finishedAt', 'acknowledgedAt'] as const) {
+  for (const at of ['stateStartedAt', 'finishedAt', 'acknowledgedAt', 'lastActivityAt'] as const) {
     const value = timestamp(e[at])
     if (value !== undefined) entry[at] = value
   }
@@ -61,8 +60,7 @@ export function migrateLedger(raw: unknown): LedgerPersistShape {
   const source = record(raw)
   return {
     v: 1, lastCheckpointAt: timestamp(source.lastCheckpointAt) ?? 0,
-    entries: Array.isArray(source.entries) ? source.entries.map(entryOf).filter(e => e !== null) : [],
-    view: normalizeView(source.view)
+    entries: Array.isArray(source.entries) ? source.entries.map(entryOf).filter(e => e !== null) : []
   }
 }
 
@@ -103,26 +101,29 @@ export class LedgerStore {
       this.storage.get(LEDGER_KEY).catch(() => { this.degraded = true }),
       this.storage.get(LEDGER_RECENT_KEY).catch(() => null)
     ])
-    return { ...migrateLedger(raw), hasView: !!record(raw).view, recent: recentOf(cache) }
+    return { ...migrateLedger(raw), recent: recentOf(cache) }
   }
 
-  saveNow(ledger: Ledger, view: ViewSpec, sessions: Record<string, SessionMeta>): Promise<void> {
+  saveNow(ledger: Ledger, sessions: Record<string, SessionMeta>): Promise<void> {
     clearTimeout(this.timer)
     this.timer = undefined
     // Capture before awaiting, then serialize commits so late host responses cannot roll a read back.
     const entries: LedgerEntry[] = []
     for (const e of ledger.all()) {
-      if (e.state === 'running') {
-        if (!e.priorUnseen) continue
+      if (e.state === 'running' && !e.priorUnseen && e.lastActivityAt === undefined) continue
+      if (e.state === 'running' && e.priorUnseen) {
         Object.assign(e, e.priorUnseen, { state: 'finished_unseen', priorUnseen: undefined })
       }
       const clean = entryOf(e)
       if (clean) entries.push(clean)
     }
-    const { shape } = trimToFit({ v: 1, lastCheckpointAt: Date.now(), view, entries })
+    const { shape } = trimToFit({ v: 1, lastCheckpointAt: Date.now(), entries })
     const recent = entries.filter(e => e.state === 'acknowledged')
       .sort((a, b) => (b.acknowledgedAt ?? 0) - (a.acknowledgedAt ?? 0))
-      .slice(0, RECENT_CAP).map(e => sessions[e.key]).filter(Boolean)
+      .slice(0, RECENT_CAP).flatMap(e => {
+        const meta = sessions[e.key]
+        return meta ? [{ ...meta, title: meta.historyTitle || meta.title }] : []
+      })
     this.writing = this.writing.then(async () => {
       if (this.degraded) return
       if (utf8Bytes(JSON.stringify(shape)) > MAX_BYTES) throw Error('ledger capacity')
